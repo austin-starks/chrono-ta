@@ -247,3 +247,105 @@ fn serde_round_trip_continues_every_new_indicator() {
         anchored_restored.next((t + ChronoDuration::minutes(1), bar1))
     );
 }
+
+#[test]
+fn multi_century_window_preserves_full_duration_across_windowed_indicators() {
+    use chrono_ta::indicators::{
+        ChaikinMoneyFlow, CommodityChannelIndex, DonchianChannel, IchimokuCloud, MaxDrawdown,
+        MaxDrawup, Maximum, MeanAbsoluteDeviation, Minimum, MoneyFlowIndex, RateOfChange,
+        SimpleMovingAverage, StandardDeviation, Stochastic, WilliamsR,
+    };
+
+    let window = Duration::from_secs(400 * 365 * 86_400);
+    let bucket = Duration::from_secs(86_400);
+    let t_1700 = Utc.with_ymd_and_hms(1700, 1, 1, 12, 0, 0).unwrap();
+    let t_2025 = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+
+    // Scalar windowed indicators: 10.0 in 1700 and 30.0 in 2025 stay in the 400-year window.
+    let mut sma = SimpleMovingAverage::new(window).unwrap();
+    sma.next((t_1700, 10.0));
+    assert_eq!(sma.next((t_2025, 30.0)), 20.0);
+
+    let mut sd = StandardDeviation::new(window).unwrap();
+    sd.next((t_1700, 10.0));
+    assert_eq!(sd.next((t_2025, 30.0)), 10.0);
+
+    let mut max = Maximum::new(window).unwrap();
+    max.next((t_1700, 50.0));
+    assert_eq!(max.next((t_2025, 30.0)), 50.0);
+
+    let mut min = Minimum::new(window).unwrap();
+    min.next((t_1700, 10.0));
+    assert_eq!(min.next((t_2025, 30.0)), 10.0);
+
+    let mut roc = RateOfChange::new(window).unwrap();
+    roc.next((t_1700, 10.0));
+    assert_eq!(roc.next((t_2025, 30.0)), 200.0);
+
+    let mut mad = MeanAbsoluteDeviation::new(window).unwrap();
+    mad.next((t_1700, 10.0));
+    assert_eq!(mad.next((t_2025, 30.0)), 10.0);
+
+    let mut mdd = MaxDrawdown::new(window).unwrap();
+    mdd.next((t_1700, 40.0));
+    assert_eq!(mdd.next((t_2025, 20.0)), 50.0);
+
+    let mut mdu = MaxDrawup::new(window).unwrap();
+    mdu.next((t_1700, 20.0));
+    assert_eq!(mdu.next((t_2025, 40.0)), 100.0);
+
+    let mut sum = RollingSum::new(window).unwrap();
+    sum.next((t_1700, 10.0));
+    assert_eq!(sum.next((t_2025, 30.0)), 40.0);
+
+    let mut lag = Lag::new(window).unwrap();
+    assert_eq!(lag.next((t_1700, 10.0)), None);
+    // 325 years < 400 years, so t_1700 is NOT yet 400 years ago.
+    assert_eq!(lag.next((t_2025, 30.0)), None);
+    // 401 years > 400 years, so t_1700 is now at or before target.
+    let t_2101 = Utc.with_ymd_and_hms(2101, 1, 1, 12, 0, 0).unwrap();
+    assert_eq!(lag.next((t_2101, 50.0)), Some(10.0));
+
+    // OHLCV windowed indicators over the same 400-year window.
+    let b1 = bar(12.0, 8.0, 10.0, 100.0);
+    let b2 = bar(32.0, 28.0, 30.0, 100.0);
+
+    let mut atr = AverageTrueRange::new(window, bucket).unwrap();
+    atr.next((t_1700, b1));
+    assert_eq!(atr.next((t_2025, b2)), 13.0); // mean(TR=4, TR=22) = 13
+
+    let mut vwap = RollingVwap::new(window, bucket).unwrap();
+    vwap.next((t_1700, b1));
+    assert_eq!(vwap.next((t_2025, b2)), Some(20.0));
+
+    let mut donchian = DonchianChannel::new(window, bucket).unwrap();
+    donchian.next((t_1700, b1));
+    let dc = donchian.next((t_2025, b2));
+    assert_eq!(dc.upper, 32.0);
+    assert_eq!(dc.lower, 8.0);
+
+    let mut stoch = Stochastic::new(window, bucket, 1, 1).unwrap();
+    stoch.next((t_1700, b1));
+    // close=30, lowest=8, highest=32 -> 100 * 22 / 24
+    assert_close(stoch.next((t_2025, b2)).k, 100.0 * 22.0 / 24.0);
+
+    let mut wr = WilliamsR::new(window, bucket).unwrap();
+    wr.next((t_1700, b1));
+    assert_close(wr.next((t_2025, b2)), -100.0 * 2.0 / 24.0);
+
+    let mut ichimoku = IchimokuCloud::new(window, window, window, bucket).unwrap();
+    ichimoku.next((t_1700, b1));
+    assert_eq!(ichimoku.next((t_2025, b2)).tenkan, 20.0);
+
+    let mut mfi = MoneyFlowIndex::new(window, bucket).unwrap();
+    mfi.next((t_1700, b1));
+    assert_eq!(mfi.next((t_2025, b2)), 100.0);
+
+    let mut cmf = ChaikinMoneyFlow::new(window, bucket).unwrap();
+    cmf.next((t_1700, bar(12.0, 8.0, 12.0, 100.0)));
+    assert_close(cmf.next((t_2025, bar(32.0, 28.0, 30.0, 100.0))), 0.5);
+
+    let mut cci = CommodityChannelIndex::new(window, bucket, 0.015).unwrap();
+    cci.next((t_1700, b1));
+    assert_close(cci.next((t_2025, b2)), 10.0 / (0.015 * 10.0));
+}

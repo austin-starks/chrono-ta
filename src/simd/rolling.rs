@@ -14,6 +14,16 @@
 
 use super::reductions::{sum, sum_squares};
 
+/// Clamp only finite negative roundoff to `0.0`, preserving `NaN` and infinities.
+#[inline]
+fn clamp_variance(var: f64) -> f64 {
+    if var.is_finite() {
+        var.max(0.0)
+    } else {
+        var
+    }
+}
+
 /// Allocates and returns the rolling mean.
 pub fn rolling_mean(values: &[f64], window: usize) -> Vec<f64> {
     let mut out = vec![0.0; values.len()];
@@ -96,7 +106,7 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
         let len = (i + 1) as f64;
         let mean = s / len;
         let var = (q - s * mean) / len;
-        out[i] = var.max(0.0).sqrt();
+        out[i] = clamp_variance(var).sqrt();
     }
 
     if n < window {
@@ -109,7 +119,7 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
     let w_f = window as f64;
     let mean = first_sum / w_f;
     let var = (first_sq - first_sum * mean) / w_f;
-    out[window - 1] = var.max(0.0).sqrt();
+    out[window - 1] = clamp_variance(var).sqrt();
 
     // Steady state.
     s = first_sum;
@@ -121,7 +131,7 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
         q += inc * inc - dec * dec;
         let mean = s / w_f;
         let var = (q - s * mean) / w_f;
-        out[i] = var.max(0.0).sqrt();
+        out[i] = clamp_variance(var).sqrt();
     }
 }
 
@@ -183,7 +193,7 @@ pub(crate) fn rolling_std_scalar(values: &[f64], window: usize) -> Vec<f64> {
         let len = (i + 1) as f64;
         let mean = s / len;
         let var = (q - s * mean) / len;
-        out[i] = var.max(0.0).sqrt();
+        out[i] = clamp_variance(var).sqrt();
     }
 
     if n < window {
@@ -199,7 +209,7 @@ pub(crate) fn rolling_std_scalar(values: &[f64], window: usize) -> Vec<f64> {
     }
     let mean = s / w_f;
     let var = (q - s * mean) / w_f;
-    out[window - 1] = var.max(0.0).sqrt();
+    out[window - 1] = clamp_variance(var).sqrt();
 
     for i in window..n {
         let inc = values[i];
@@ -208,7 +218,7 @@ pub(crate) fn rolling_std_scalar(values: &[f64], window: usize) -> Vec<f64> {
         q += inc * inc - dec * dec;
         let mean = s / w_f;
         let var = (q - s * mean) / w_f;
-        out[i] = var.max(0.0).sqrt();
+        out[i] = clamp_variance(var).sqrt();
     }
 
     out
@@ -285,6 +295,13 @@ mod tests {
         for x in out {
             assert!(x.abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn rolling_std_preserves_nan() {
+        let out = rolling_std(&[10.0, f64::NAN], 2);
+        assert_eq!(out[0], 0.0);
+        assert!(out[1].is_nan(), "expected NaN, got {}", out[1]);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{errors::Result, Next, NextBatch, Reset};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
@@ -16,11 +16,11 @@ pub struct SimpleMovingAverage {
     window: VecDeque<(DateTime<Utc>, f64)>,
     sum: f64,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration`, computed once on first use
-    /// so `next()` avoids a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration`, computed once on first use
+    /// so `next()` avoids repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
 }
 
 impl SimpleMovingAverage {
@@ -48,15 +48,12 @@ impl SimpleMovingAverage {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
-        let cutoff_nanos = current_time
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(dur_nanos);
+            .get_or_insert_with(|| duration_nanos(self.duration));
+        let cutoff_nanos = timestamp_nanos(current_time).saturating_sub(dur_nanos);
         while self
             .window
             .front()
-            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos)
+            .is_some_and(|&(time, _)| timestamp_nanos(time) <= cutoff_nanos)
         {
             if let Some((_, value)) = self.window.pop_front() {
                 self.sum -= value;
@@ -201,5 +198,24 @@ mod tests {
             (got - expected).abs() < 1e-10,
             "got {got}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn test_multi_century_duration_does_not_truncate_at_292_years() {
+        // 400-year window: 1700 -> 2025 is 325 years (< 400 years), so both
+        // observations must remain in the window and average to 20.0.
+        let four_hundred_years = Duration::from_secs(400 * 365 * 86_400);
+        let mut sma = SimpleMovingAverage::new(four_hundred_years).unwrap();
+        let t_1700 = Utc.with_ymd_and_hms(1700, 1, 1, 12, 0, 0).unwrap();
+        let t_2025 = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+        let t_2101 = Utc.with_ymd_and_hms(2101, 1, 1, 12, 0, 0).unwrap();
+
+        assert_eq!(sma.next((t_1700, 10.0)), 10.0);
+        assert_eq!(sma.next((t_2025, 30.0)), 20.0);
+        assert_eq!(sma.get_window().len(), 2);
+
+        // 2101 is > 400 years after 1700 (expires 1700), but only 76 years after 2025.
+        assert_eq!(sma.next((t_2101, 50.0)), 40.0);
+        assert_eq!(sma.get_window().len(), 2);
     }
 }

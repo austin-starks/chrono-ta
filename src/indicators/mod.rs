@@ -1,3 +1,30 @@
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+
+/// Exact signed nanoseconds since the Unix epoch for any [`DateTime<Utc>`].
+///
+/// Unlike [`DateTime::timestamp_nanos_opt`], which overflows `i64` outside
+/// ~1677..2262, `i128` covers chrono's full date range and every
+/// [`std::time::Duration`] without truncation.
+#[inline]
+pub(crate) fn timestamp_nanos(ts: DateTime<Utc>) -> i128 {
+    i128::from(ts.timestamp()) * 1_000_000_000 + i128::from(ts.timestamp_subsec_nanos())
+}
+
+/// Exact duration length in nanoseconds as `i128` (every `std::time::Duration`
+/// fits in `i128` without truncation, unlike `i64` which caps at ~292 years).
+#[inline]
+pub(crate) fn duration_nanos(duration: Duration) -> i128 {
+    i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX)
+}
+
+/// Exact window-expiry cutoff timestamp in `i128` nanoseconds.
+#[inline]
+pub(crate) fn cutoff_nanos(current_time: DateTime<Utc>, duration: Duration) -> i128 {
+    timestamp_nanos(current_time).saturating_sub(duration_nanos(duration))
+}
+
 mod exponential_moving_average;
 pub use self::exponential_moving_average::ExponentialMovingAverage;
 

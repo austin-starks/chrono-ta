@@ -159,11 +159,11 @@ impl SlidingExtrema {
         self.stamps.push_back(timestamp);
     }
 
-    pub fn expire_before(&mut self, cutoff_nanos: i64) {
+    pub fn expire_before(&mut self, cutoff_nanos: i128) {
         while self
             .stamps
             .front()
-            .is_some_and(|ts| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos)
+            .is_some_and(|&ts| super::timestamp_nanos(ts) <= cutoff_nanos)
         {
             self.stamps.pop_front();
             self.highs.pop_front();

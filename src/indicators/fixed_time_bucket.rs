@@ -32,9 +32,11 @@ impl FixedTimeBucket {
     }
 
     pub(crate) fn update(&mut self, timestamp: DateTime<Utc>) -> BucketUpdate {
-        let width_nanos = i64::try_from(self.width.as_nanos()).unwrap_or(i64::MAX);
-        let timestamp_nanos = timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN);
-        let bucket = timestamp_nanos.div_euclid(width_nanos);
+        let width_nanos = super::duration_nanos(self.width);
+        let ts_nanos = super::timestamp_nanos(timestamp);
+        let bucket_i128 = ts_nanos.div_euclid(width_nanos);
+        let bucket =
+            i64::try_from(bucket_i128).unwrap_or(if bucket_i128 < 0 { i64::MIN } else { i64::MAX });
 
         let update = match self.current {
             None => BucketUpdate::First,

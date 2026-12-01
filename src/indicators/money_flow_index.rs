@@ -68,11 +68,8 @@ impl MoneyFlowIndex {
         }
     }
 
-    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, self.window)
     }
 
     fn add_contrib(&mut self, c: f64) {
@@ -104,7 +101,7 @@ impl MoneyFlowIndex {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             self.bars.pop_front();
             if let Some(c) = self.contrib.pop_front() {

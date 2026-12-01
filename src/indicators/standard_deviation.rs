@@ -3,7 +3,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::errors::Result;
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{Next, NextBatch, Reset};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
@@ -16,11 +16,11 @@ pub struct StandardDeviation {
     duration: Duration,
     window: VecDeque<(DateTime<Utc>, f64)>,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration` (computed once on first use)
-    /// so `next()` skips a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration` (computed once on first use)
+    /// so `next()` skips repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
     /// Running mean maintained with Welford updates and periodic drift-guarded
     /// two-pass recomputation from `window`. Transient; rebuilt after deserialize.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -96,7 +96,7 @@ impl StandardDeviation {
                 })
                 .sum();
             self.mean = mean;
-            self.m2 = m2.max(0.0);
+            self.m2 = if m2.is_finite() { m2.max(0.0) } else { m2 };
         }
         self.ops_since_recompute = 0;
         self.stats_synced = true;
@@ -142,19 +142,15 @@ impl StandardDeviation {
 
     // Helper method to remove old data points
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) -> bool {
-        // Convert std::time::Duration to chrono::Duration for the subtraction
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
-        let cutoff_nanos = current_time
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(dur_nanos);
+            .get_or_insert_with(|| duration_nanos(self.duration));
+        let cutoff_nanos = timestamp_nanos(current_time).saturating_sub(dur_nanos);
         let mut need_recompute = false;
         while self
             .window
             .front()
-            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos)
+            .is_some_and(|&(time, _)| timestamp_nanos(time) <= cutoff_nanos)
         {
             if let Some((_, old_value)) = self.window.pop_front() {
                 need_recompute |= self.welford_remove(old_value);
@@ -202,10 +198,22 @@ impl Next<f64> for StandardDeviation {
 
         // Calculate the population standard deviation
         let n = self.window.len();
-        if n <= 1 {
+        if n == 0 {
             0.0
+        } else if n == 1 {
+            if self.mean.is_finite() {
+                0.0
+            } else {
+                f64::NAN
+            }
         } else {
-            (self.m2 / n as f64).max(0.0).sqrt()
+            let variance = self.m2 / n as f64;
+            let clamped = if variance.is_finite() {
+                variance.max(0.0)
+            } else {
+                variance
+            };
+            clamped.sqrt()
         }
     }
 }
@@ -357,6 +365,31 @@ mod tests {
             (got - expected).abs() < 1e-10,
             "got {got}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn test_nan_is_preserved_and_recovers_after_expiry() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        // 2-day window: observations at day 0 and day 1 coexist; day 3 expires day 1.
+        let mut sd = StandardDeviation::new(Duration::from_secs(2 * 86_400)).unwrap();
+
+        assert_eq!(sd.next((base, 10.0)), 0.0);
+        // NaN in the window must produce NaN, not be clamped to 0.0.
+        let with_nan = sd.next((base + chrono::Duration::days(1), f64::NAN));
+        assert!(with_nan.is_nan(), "expected NaN, got {with_nan}");
+
+        // While NaN is still inside the 2-day window, output stays NaN.
+        let still_nan = sd.next((base + chrono::Duration::days(2), 20.0));
+        assert!(still_nan.is_nan(), "expected NaN, got {still_nan}");
+
+        // On day 3, day 1 (NaN) expires (<= cutoff), leaving [20.0, 30.0] -> sd = 5.0.
+        let recovered = sd.next((base + chrono::Duration::days(3), 30.0));
+        assert_eq!(recovered, 5.0);
+
+        // Single-element NaN window also returns NaN, and same-bucket replacement recovers.
+        let mut single = StandardDeviation::new(Duration::from_secs(2 * 86_400)).unwrap();
+        assert!(single.next((base, f64::NAN)).is_nan());
+        assert_eq!(single.next((base + chrono::Duration::hours(1), 42.0)), 0.0);
     }
 
     #[cfg(feature = "serde")]

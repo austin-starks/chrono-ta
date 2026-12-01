@@ -36,17 +36,14 @@ impl ExponentialMovingAverage {
         if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
             Err(TaError::InvalidParameter)
         } else {
-            // Determine the unit for periods based on duration:
-            // - < 1 minute: seconds (1s)
-            // - < 1 day: minutes (60s)
-            // - >= 1 day: days (86400s)
-            let unit_seconds = if duration < Duration::from_secs(60) {
-                1.0
-            } else if duration < Duration::from_secs(86400) {
-                60.0
-            } else {
-                86400.0
-            };
+            // Derive the period unit directly from the detector's effective bucket
+            // cadence so EMA's smoothing factor always matches how often distinct
+            // observations are appended:
+            // - < 5 minutes: 1-second buckets
+            // - 5 minutes .. < 1 day: 1-minute (60s) buckets
+            // - >= 1 day: daily (86400s) buckets
+            let detector = AdaptiveTimeDetector::new(duration);
+            let unit_seconds = detector.bucket_width_secs();
 
             // Clamp periods >= 1.0 so sub-second durations cannot yield k > 1.0
             // (which would cause overshoot and instability).
@@ -57,7 +54,7 @@ impl ExponentialMovingAverage {
                 k: 2.0 / (periods + 1.0),
                 current: 0.0,
                 is_new: true,
-                detector: AdaptiveTimeDetector::new(duration),
+                detector,
                 last_value: 0.0,
                 prev_current: None,
                 is_first_bucket: false,
@@ -460,5 +457,66 @@ mod tests {
                 "EMA({dur:?}) overshot: got {step}"
             );
         }
+    }
+
+    #[test]
+    fn test_duration_boundaries_align_with_detector_bucket_width() {
+        use chrono::TimeZone;
+
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+
+        // 59s vs 60s: both use 1-second buckets (< 5 minutes), so 60s must smooth
+        // continuously across the 1-minute mark rather than jumping to pass-through 110.
+        let mut ema59 = ExponentialMovingAverage::new(Duration::from_secs(59)).unwrap();
+        assert_eq!(ema59.next((base, 100.0)), 100.0);
+        let v59 = ema59.next((base + chrono::Duration::seconds(1), 110.0));
+        assert!((v59 - (100.0 + 10.0 * (2.0 / 60.0))).abs() < 1e-12);
+
+        let mut ema60 = ExponentialMovingAverage::new(Duration::from_secs(60)).unwrap();
+        assert_eq!(ema60.next((base, 100.0)), 100.0);
+        let v60 = ema60.next((base + chrono::Duration::seconds(1), 110.0));
+        assert!((v60 - (100.0 + 10.0 * (2.0 / 61.0))).abs() < 1e-12);
+        assert!(v60 < v59, "longer 60s EMA should smooth more than 59s EMA");
+
+        // 5-minute boundary: 299s uses 1s buckets (299 periods); 300s uses 60s buckets (5 periods).
+        let mut ema299 = ExponentialMovingAverage::new(Duration::from_secs(299)).unwrap();
+        assert_eq!(ema299.next((base, 100.0)), 100.0);
+        let v299 = ema299.next((base + chrono::Duration::seconds(1), 110.0));
+        assert!((v299 - (100.0 + 10.0 * (2.0 / 300.0))).abs() < 1e-12);
+
+        let mut ema300 = ExponentialMovingAverage::new(Duration::from_secs(300)).unwrap();
+        assert_eq!(ema300.next((base, 100.0)), 100.0);
+        // Same 1-minute bucket replaces the seed; next minute applies k = 2 / (5 + 1) = 1/3.
+        assert_eq!(
+            ema300.next((base + chrono::Duration::seconds(1), 100.0)),
+            100.0
+        );
+        let v300 = ema300.next((base + chrono::Duration::minutes(1), 110.0));
+        assert!((v300 - (100.0 + 10.0 * (2.0 / 6.0))).abs() < 1e-12);
+
+        // 1-day boundary: 86_399s uses 60s buckets; 86_400s uses daily buckets.
+        let mut ema_sub_day = ExponentialMovingAverage::new(Duration::from_secs(86_399)).unwrap();
+        assert_eq!(ema_sub_day.next((base, 100.0)), 100.0);
+        let v_sub_day = ema_sub_day.next((base + chrono::Duration::minutes(1), 110.0));
+        let expected_sub_day = 100.0 + 10.0 * (2.0 / (86_399.0 / 60.0 + 1.0));
+        assert!((v_sub_day - expected_sub_day).abs() < 1e-12);
+
+        let mut ema_one_day = ExponentialMovingAverage::new(Duration::from_secs(86_400)).unwrap();
+        assert_eq!(ema_one_day.next((base, 100.0)), 100.0);
+        // Same session replaces seed; next session has periods = 1 -> k = 1.0.
+        assert_eq!(
+            ema_one_day.next((base + chrono::Duration::minutes(1), 100.0)),
+            100.0
+        );
+        assert_eq!(
+            ema_one_day.next((base + chrono::Duration::days(1), 110.0)),
+            110.0
+        );
+
+        let mut ema_two_day =
+            ExponentialMovingAverage::new(Duration::from_secs(2 * 86_400)).unwrap();
+        assert_eq!(ema_two_day.next((base, 100.0)), 100.0);
+        let v_two_day = ema_two_day.next((base + chrono::Duration::days(1), 110.0));
+        assert!((v_two_day - (100.0 + 10.0 * (2.0 / 3.0))).abs() < 1e-12);
     }
 }

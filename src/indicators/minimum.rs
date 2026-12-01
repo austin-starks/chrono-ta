@@ -3,7 +3,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::errors::Result;
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{Next, NextBatch, Reset};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
@@ -18,21 +18,21 @@ pub struct Minimum {
     /// repeated `DateTime` conversion from the no-expiry hot path without
     /// changing the serialized indicator state.
     #[cfg_attr(feature = "serde", serde(skip))]
-    window_nanos: VecDeque<i64>,
+    window_nanos: VecDeque<i128>,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration` (computed once on first use)
-    /// so `next()` skips a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration` (computed once on first use)
+    /// so `next()` skips repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
     /// Monotonic-increasing candidate deque over the *sealed* points (every
     /// point except the current/newest): entries run in increasing time (front
     /// oldest) and strictly increasing value, so `front()` is the min over the
     /// sealed points. Combined with the current point it gives the window min in
-    /// O(1) amortized instead of an O(window) scan. Transient — rebuilt after a
-    /// thin and defensively after a deserialize. Never a persisted contract.
+    /// O(1) amortized instead of an O(window) scan. Transient — rebuilt
+    /// defensively after a deserialize. Never a persisted contract.
     #[cfg_attr(feature = "serde", serde(skip))]
-    mono: VecDeque<(i64, f64)>,
+    mono: VecDeque<(i128, f64)>,
 }
 
 impl Minimum {
@@ -73,22 +73,22 @@ impl Minimum {
         self.mono.clear();
         let sealed_len = self.window.len().saturating_sub(1);
         for (index, &(timestamp, value)) in self.window.iter().enumerate() {
-            let timestamp_nanos = timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN);
-            self.window_nanos.push_back(timestamp_nanos);
+            let ts_nanos = timestamp_nanos(timestamp);
+            self.window_nanos.push_back(ts_nanos);
             if index >= sealed_len {
                 continue;
             }
             while self.mono.back().is_some_and(|&(_, bv)| bv >= value) {
                 self.mono.pop_back();
             }
-            self.mono.push_back((timestamp_nanos, value));
+            self.mono.push_back((ts_nanos, value));
         }
     }
 
-    fn remove_old(&mut self, current_nanos: i64) {
+    fn remove_old(&mut self, current_nanos: i128) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+            .get_or_insert_with(|| duration_nanos(self.duration));
         let cutoff_nanos = current_nanos.saturating_sub(dur_nanos);
         while self
             .window_nanos
@@ -128,8 +128,8 @@ impl Next<f64> for Minimum {
 
         // ALWAYS remove old data first, regardless of replace/add (evicts
         // expired points from both the window and the sealed-candidate deque).
-        let timestamp_nanos = timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN);
-        self.remove_old(timestamp_nanos);
+        let ts_nanos = timestamp_nanos(timestamp);
+        self.remove_old(ts_nanos);
 
         if should_replace {
             // Same bucket: drop the current (newest) point. It is `window.back()`
@@ -155,7 +155,7 @@ impl Next<f64> for Minimum {
         // The new point becomes the current (newest) point. It stays OUT of
         // `mono` until a later new-bucket tick seals it.
         self.window.push_back((timestamp, value));
-        self.window_nanos.push_back(timestamp_nanos);
+        self.window_nanos.push_back(ts_nanos);
 
         // O(1) min = min(best sealed candidate, current point). In debug builds,
         // cross-check against the authoritative scan so any desync fails loudly.

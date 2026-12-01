@@ -164,6 +164,32 @@ mod tests {
     }
 
     #[test]
+    fn test_nan_is_preserved_and_recovers_after_expiry() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        let mut bb = BollingerBands::new(Duration::from_secs(2 * 86_400), 2.0).unwrap();
+
+        assert_eq!(bb.next((base, 10.0)), 10.0);
+        let out = bb.next_bands((base + chrono::Duration::days(1), f64::NAN));
+        assert!(out.average.is_nan());
+        assert!(out.upper.is_nan());
+        assert!(out.lower.is_nan());
+
+        // Day 2 still has day 1's NaN in window.
+        assert!(bb.next((base + chrono::Duration::days(2), 20.0)).is_nan());
+
+        // Day 3 expires day 1's NaN, leaving [20.0, 30.0]: mean=25, sd=5, bands=[15, 35].
+        let recovered = bb.next_bands((base + chrono::Duration::days(3), 30.0));
+        assert_eq!(
+            recovered,
+            BollingerBandsOutput {
+                average: 25.0,
+                upper: 35.0,
+                lower: 15.0
+            }
+        );
+    }
+
+    #[test]
     fn test_reset() {
         let mut bb = BollingerBands::new(Duration::from_secs(5 * 86400), 2.0_f64).unwrap(); // 5 days
         let now = Utc::now();

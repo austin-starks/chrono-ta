@@ -96,6 +96,18 @@ impl AdaptiveTimeDetector {
         &self.frequency
     }
 
+    /// Effective bucket width in seconds for this detector's cadence:
+    /// - `< 5 minutes`: 1 second
+    /// - `5 minutes .. 1 day`: 60 seconds
+    /// - `>= 1 day`: 86,400 seconds (one trading session / day)
+    pub(crate) fn bucket_width_secs(&self) -> f64 {
+        match &self.frequency {
+            DetectedFrequency::Intraday(d) => d.as_secs_f64().max(1.0),
+            DetectedFrequency::DailyOHLC => 86_400.0,
+            DetectedFrequency::Unknown => 1.0,
+        }
+    }
+
     /// Process a new timestamp and determine if it should replace the previous value
     /// Returns true if this is a duplicate within the same time bucket (should replace)
     /// Returns false if this is a new time period (should append)

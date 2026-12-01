@@ -106,16 +106,16 @@ use chrono_ta::indicators::ExponentialMovingAverage;
 use chrono_ta::Next;
 use std::time::Duration;
 
-let mut ema = ExponentialMovingAverage::new(Duration::from_secs(3 * 60)).unwrap();
+let mut ema = ExponentialMovingAverage::new(Duration::from_secs(3 * 86_400)).unwrap();
 let start = Utc.with_ymd_and_hms(2026, 9, 20, 14, 30, 0).unwrap();
 
 assert_eq!(ema.next((start, 2.0)), 2.0);
 assert_eq!(
-    ema.next((start + ChronoDuration::minutes(1), 5.0)),
+    ema.next((start + ChronoDuration::days(1), 5.0)),
     3.5
 );
 assert_eq!(
-    ema.next((start + ChronoDuration::minutes(2), 1.0)),
+    ema.next((start + ChronoDuration::days(2), 1.0)),
     2.25
 );
 ```

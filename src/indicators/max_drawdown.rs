@@ -1,6 +1,6 @@
 use crate::errors::{Result, TaError};
 use crate::indicators::window_aggregate::{DrawdownAgg, MonoidWindow, WindowAggregate};
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{Next, NextBatch, Reset};
 use chrono::{DateTime, Utc}; // Remove Duration from here
 #[cfg(feature = "serde")]
@@ -15,11 +15,11 @@ pub struct MaxDrawdown {
     duration: Duration, // Now std::time::Duration
     window: VecDeque<(DateTime<Utc>, f64)>,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration` (computed once on first use)
-    /// so `next()` skips a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration` (computed once on first use)
+    /// so `next()` skips repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
     // Incremental aggregate over all-but-last window element. Derived state,
     // rebuilt lazily from `window` (e.g. after deserialize) via `ensure_built`.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -69,15 +69,12 @@ impl MaxDrawdown {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
-        let cutoff_nanos = current_time
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(dur_nanos);
+            .get_or_insert_with(|| duration_nanos(self.duration));
+        let cutoff_nanos = timestamp_nanos(current_time).saturating_sub(dur_nanos);
         while self
             .window
             .front()
-            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) < cutoff_nanos)
+            .is_some_and(|&(time, _)| timestamp_nanos(time) < cutoff_nanos)
         {
             if self.window.len() > 1 {
                 self.swag.pop_front();

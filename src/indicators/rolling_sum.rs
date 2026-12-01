@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{cutoff_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{errors::Result, Next, NextBatch, Reset};
 
 /// Sum of observations retained in an elapsed-time window.
@@ -41,14 +41,12 @@ impl RollingSum {
     }
 
     fn remove_expired(&mut self, current_time: DateTime<Utc>) {
-        let duration_nanos = i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX);
-        let cutoff = current_time
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(duration_nanos);
-        while self.window.front().is_some_and(|(timestamp, _)| {
-            timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff
-        }) {
+        let cutoff = cutoff_nanos(current_time, self.duration);
+        while self
+            .window
+            .front()
+            .is_some_and(|&(timestamp, _)| timestamp_nanos(timestamp) <= cutoff)
+        {
             if let Some((_, value)) = self.window.pop_front() {
                 self.sum -= value;
             }
