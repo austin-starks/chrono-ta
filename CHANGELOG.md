@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.2 - 2026-12-01
+
+- Added `ExponentialMovingAverage::with_periods(duration, periods)` so callers with an explicit observation cadence (e.g. 5-minute bars over a 15-minute window or 1-minute bars under 5 minutes) can specify exact smoothing periods directly while preserving `duration`-driven bucket replacement.
+
 ## 3.0.1 - 2026-12-01
 
 - Replaced naive sum-of-squares variance in `StandardDeviation` with sliding Welford + drift-guarded shifted two-pass recomputation and finite-only negative-roundoff clamping, eliminating flat-series `NaN` while preserving `NaN` on missing observations.

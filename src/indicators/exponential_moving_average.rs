@@ -61,6 +61,32 @@ impl ExponentialMovingAverage {
             })
         }
     }
+
+    /// Create an EMA whose bucket replacement follows `duration`, using an
+    /// explicit smoothing `periods` count (`k = 2 / (periods + 1)`).
+    ///
+    /// Useful when the caller's observation cadence differs from the detector's
+    /// default bucket width (for example, smoothing 5-minute bars over a
+    /// 15-minute window with `periods = 3.0`, or smoothing 1-minute bars over
+    /// a 3-minute window with `periods = 3.0`).
+    pub fn with_periods(duration: Duration, periods: f64) -> Result<Self> {
+        if (duration.as_secs() == 0 && duration.subsec_nanos() == 0)
+            || !periods.is_finite()
+            || periods < 1.0
+        {
+            return Err(TaError::InvalidParameter);
+        }
+        Ok(Self {
+            duration,
+            k: 2.0 / (periods + 1.0),
+            current: 0.0,
+            is_new: true,
+            detector: AdaptiveTimeDetector::new(duration),
+            last_value: 0.0,
+            prev_current: None,
+            is_first_bucket: false,
+        })
+    }
 }
 
 impl Next<f64> for ExponentialMovingAverage {
@@ -518,5 +544,28 @@ mod tests {
         assert_eq!(ema_two_day.next((base, 100.0)), 100.0);
         let v_two_day = ema_two_day.next((base + chrono::Duration::days(1), 110.0));
         assert!((v_two_day - (100.0 + 10.0 * (2.0 / 3.0))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_with_periods_explicit_smoothing() {
+        use chrono::TimeZone;
+        assert!(ExponentialMovingAverage::with_periods(Duration::from_secs(0), 3.0).is_err());
+        assert!(ExponentialMovingAverage::with_periods(Duration::from_secs(900), 0.5).is_err());
+        assert!(
+            ExponentialMovingAverage::with_periods(Duration::from_secs(900), f64::NAN).is_err()
+        );
+
+        // 15-minute window of 5-minute candles: periods = 3.0 -> k = 0.5.
+        let mut ema =
+            ExponentialMovingAverage::with_periods(Duration::from_secs(900), 3.0).unwrap();
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 14, 30, 0).unwrap();
+        assert_eq!(ema.next((base, 100.0)), 100.0);
+        // Revision in same 1-minute bucket replaces seed cleanly.
+        assert_eq!(
+            ema.next((base + chrono::Duration::seconds(20), 102.0)),
+            102.0
+        );
+        // Next 5-minute candle applies k = 0.5.
+        assert!((ema.next((base + chrono::Duration::minutes(5), 110.0)) - 106.0).abs() < 1e-12);
     }
 }
