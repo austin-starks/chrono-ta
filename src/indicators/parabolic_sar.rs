@@ -149,17 +149,21 @@ where
             self.lows = snap.lows;
         }
         let (high, low) = (input.high(), input.low());
-        self.live = Some((high, low));
-
         if high.is_nan() || low.is_nan() {
+            self.live = None;
             self.sar = Some(f64::NAN);
             return f64::NAN;
         }
+        self.live = Some((high, low));
 
-        // Seed from the first bar: long with the low as the initial SAR.
+        // Seed from the first bar (or re-seed cleanly after a NaN bar): long
+        // with the low as the initial SAR.
         let mut sar = match self.sar {
             Some(sar) if !sar.is_nan() => sar,
             _ => {
+                self.long = true;
+                self.highs.clear();
+                self.lows.clear();
                 self.extreme = Some(high);
                 self.acceleration = self.step;
                 self.sar = Some(low);
@@ -330,5 +334,137 @@ mod tests {
         let long_sar = sar.next((t + chrono::Duration::days(2), bar(16.0, 6.0, 15.5)));
         assert!(sar.long);
         assert_eq!(long_sar, 6.0);
+    }
+
+    #[derive(Clone, Copy)]
+    struct RawBar {
+        high: f64,
+        low: f64,
+        close: f64,
+    }
+
+    impl High for RawBar {
+        fn high(&self) -> f64 {
+            self.high
+        }
+    }
+
+    impl Low for RawBar {
+        fn low(&self) -> f64 {
+            self.low
+        }
+    }
+
+    impl Close for RawBar {
+        fn close(&self) -> f64 {
+            self.close
+        }
+    }
+
+    #[test]
+    fn reseed_after_downtrend_nan_and_half_nan_starts_clean_uptrend() {
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut sar = ParabolicSar::default();
+
+        // Drive ParabolicSar into a confirmed downtrend (long == false).
+        for i in 0..4 {
+            let c = 20.0 + i as f64;
+            sar.next((
+                t + chrono::Duration::days(i),
+                RawBar {
+                    high: c + 0.5,
+                    low: c - 0.5,
+                    close: c,
+                },
+            ));
+        }
+        sar.next((
+            t + chrono::Duration::days(4),
+            RawBar {
+                high: 18.0,
+                low: 10.0,
+                close: 11.0,
+            },
+        ));
+        sar.next((
+            t + chrono::Duration::days(5),
+            RawBar {
+                high: 12.0,
+                low: 8.0,
+                close: 9.0,
+            },
+        ));
+        assert!(!sar.long);
+
+        // Feed a full NaN bar and half-NaN bars; none may leak into live/highs/lows.
+        assert!(sar
+            .next((
+                t + chrono::Duration::days(6),
+                RawBar {
+                    high: f64::NAN,
+                    low: f64::NAN,
+                    close: f64::NAN,
+                },
+            ))
+            .is_nan());
+        assert!(sar.live.is_none());
+
+        assert!(sar
+            .next((
+                t + chrono::Duration::days(7),
+                RawBar {
+                    high: 500.0,
+                    low: f64::NAN,
+                    close: f64::NAN,
+                },
+            ))
+            .is_nan());
+        assert!(sar.live.is_none());
+
+        assert!(sar
+            .next((
+                t + chrono::Duration::days(8),
+                RawBar {
+                    high: f64::NAN,
+                    low: 1.0,
+                    close: f64::NAN,
+                },
+            ))
+            .is_nan());
+        assert!(sar.live.is_none());
+
+        // Now feed rising finite bars and verify an exact clean uptrend re-seed
+        // matching a brand-new ParabolicSar with no stale highs/lows or inverted long flag.
+        let rising = [
+            RawBar {
+                high: 102.0,
+                low: 100.0,
+                close: 101.0,
+            },
+            RawBar {
+                high: 105.0,
+                low: 101.0,
+                close: 104.0,
+            },
+            RawBar {
+                high: 109.0,
+                low: 104.0,
+                close: 108.0,
+            },
+            RawBar {
+                high: 114.0,
+                low: 108.0,
+                close: 113.0,
+            },
+        ];
+
+        let mut fresh = ParabolicSar::default();
+        for (idx, item) in rising.into_iter().enumerate() {
+            let ts = t + chrono::Duration::days(9 + idx as i64);
+            let got = sar.next((ts, item));
+            let expected = fresh.next((ts, item));
+            assert!(sar.long, "expected uptrend on post-NaN bar {idx}");
+            assert_eq!(got, expected, "post-NaN bar {idx} diverged from fresh SAR");
+        }
     }
 }

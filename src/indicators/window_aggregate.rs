@@ -117,7 +117,7 @@ impl WindowAggregate for DrawdownAgg {
                 ratio: f64::NAN,
             };
         }
-        let cross = if self.max > 0.0 {
+        let cross = if self.max.is_finite() && self.max > 0.0 {
             ((self.max - other.min) / self.max).max(0.0)
         } else {
             0.0
@@ -266,5 +266,24 @@ impl WindowAggregate for DrawupAgg {
 
     fn ratio(&self) -> f64 {
         self.ratio
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawdown_agg_guards_infinite_peak() {
+        let combined = DrawdownAgg::leaf(f64::INFINITY).combine(&DrawdownAgg::leaf(10.0));
+        assert!(!combined.ratio().is_nan());
+        assert_eq!(combined.ratio(), 0.0);
+
+        let mut window = MonoidWindow::<DrawdownAgg>::default();
+        window.push_back(f64::INFINITY);
+        window.push_back(10.0);
+        let agg = window.aggregate().unwrap();
+        assert!(!agg.ratio().is_nan());
+        assert_eq!(agg.ratio(), 0.0);
     }
 }
