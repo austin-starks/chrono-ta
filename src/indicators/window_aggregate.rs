@@ -81,27 +81,69 @@ impl<A: WindowAggregate> MonoidWindow<A> {
 }
 
 /// Maximum drawdown aggregate: peak-to-trough decline, peak before trough.
+///
+/// Defined for positive price / equity series. Non-positive peaks (`max <= 0.0`)
+/// contribute `0.0` instead of dividing by zero or inverting signs, and `NaN`
+/// propagates until all `NaN` observations expire from the window.
 #[derive(Debug, Clone)]
 pub struct DrawdownAgg {
     min: f64,
-    max: f64,
+    highest_peak: f64,
+    lowest_peak: f64,
     ratio: f64,
 }
 
 impl WindowAggregate for DrawdownAgg {
     fn leaf(value: f64) -> Self {
-        Self {
-            min: value,
-            max: value,
-            ratio: 0.0,
+        if value.is_nan() {
+            Self {
+                min: f64::NAN,
+                highest_peak: f64::NAN,
+                lowest_peak: f64::NAN,
+                ratio: f64::NAN,
+            }
+        } else {
+            Self {
+                min: value,
+                highest_peak: if value.is_finite() {
+                    value.max(0.0)
+                } else {
+                    0.0
+                },
+                lowest_peak: if value.is_finite() && value > 0.0 {
+                    value
+                } else {
+                    f64::INFINITY
+                },
+                ratio: 0.0,
+            }
         }
     }
 
     fn combine(&self, other: &Self) -> Self {
-        let cross = (self.max - other.min) / self.max;
+        if self.ratio.is_nan() || other.ratio.is_nan() {
+            return Self {
+                min: f64::NAN,
+                highest_peak: f64::NAN,
+                lowest_peak: f64::NAN,
+                ratio: f64::NAN,
+            };
+        }
+        // For a negative trough, the smallest eligible denominator gives the largest decline.
+        let peak = if other.min < 0.0 {
+            self.lowest_peak
+        } else {
+            self.highest_peak
+        };
+        let cross = if peak.is_finite() && peak > 0.0 {
+            ((peak - other.min) / peak).max(0.0)
+        } else {
+            0.0
+        };
         Self {
             min: self.min.min(other.min),
-            max: self.max.max(other.max),
+            highest_peak: self.highest_peak.max(other.highest_peak),
+            lowest_peak: self.lowest_peak.min(other.lowest_peak),
             ratio: self.ratio.max(other.ratio).max(cross),
         }
     }
@@ -192,26 +234,50 @@ impl SlidingExtrema {
 }
 
 /// Maximum drawup aggregate: trough-to-peak rise, trough before peak.
+///
+/// Defined for positive price / equity series. Tracks the minimum strictly
+/// positive trough (`min_positive`) so non-positive observations (`<= 0.0`)
+/// never produce `+Inf`, invert signs, or mask subsequent positive troughs.
+/// `NaN` propagates until all `NaN` observations expire from the window.
 #[derive(Debug, Clone)]
 pub struct DrawupAgg {
-    min: f64,
+    min_positive: f64,
     max: f64,
     ratio: f64,
 }
 
 impl WindowAggregate for DrawupAgg {
     fn leaf(value: f64) -> Self {
-        Self {
-            min: value,
-            max: value,
-            ratio: 0.0,
+        if value.is_nan() {
+            Self {
+                min_positive: f64::NAN,
+                max: f64::NAN,
+                ratio: f64::NAN,
+            }
+        } else {
+            Self {
+                min_positive: if value > 0.0 { value } else { f64::INFINITY },
+                max: value,
+                ratio: 0.0,
+            }
         }
     }
 
     fn combine(&self, other: &Self) -> Self {
-        let cross = (other.max - self.min) / self.min;
+        if self.ratio.is_nan() || other.ratio.is_nan() {
+            return Self {
+                min_positive: f64::NAN,
+                max: f64::NAN,
+                ratio: f64::NAN,
+            };
+        }
+        let cross = if self.min_positive.is_finite() && self.min_positive > 0.0 {
+            ((other.max - self.min_positive) / self.min_positive).max(0.0)
+        } else {
+            0.0
+        };
         Self {
-            min: self.min.min(other.min),
+            min_positive: self.min_positive.min(other.min_positive),
             max: self.max.max(other.max),
             ratio: self.ratio.max(other.ratio).max(cross),
         }
@@ -219,5 +285,37 @@ impl WindowAggregate for DrawupAgg {
 
     fn ratio(&self) -> f64 {
         self.ratio
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawdown_is_independent_of_window_grouping() {
+        for (a, b, c, expected) in [(f64::INFINITY, 100.0, 50.0, 0.5), (1.0, 2.0, -1.0, 2.0)] {
+            let (a, b, c) = (
+                DrawdownAgg::leaf(a),
+                DrawdownAgg::leaf(b),
+                DrawdownAgg::leaf(c),
+            );
+            assert_eq!(a.combine(&b).combine(&c).ratio(), expected);
+            assert_eq!(a.combine(&b.combine(&c)).ratio(), expected);
+        }
+    }
+
+    #[test]
+    fn drawdown_agg_guards_infinite_peak() {
+        let combined = DrawdownAgg::leaf(f64::INFINITY).combine(&DrawdownAgg::leaf(10.0));
+        assert!(!combined.ratio().is_nan());
+        assert_eq!(combined.ratio(), 0.0);
+
+        let mut window = MonoidWindow::<DrawdownAgg>::default();
+        window.push_back(f64::INFINITY);
+        window.push_back(10.0);
+        let agg = window.aggregate().unwrap();
+        assert!(!agg.ratio().is_nan());
+        assert_eq!(agg.ratio(), 0.0);
     }
 }

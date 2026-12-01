@@ -15,13 +15,14 @@ use crate::{Close, High, Low, Next, NextBatch, Reset, Volume};
 /// CLV = ((close − low) − (high − close)) / (high − low) (0.0 on a flat
 /// bucket). The line is the running total since construction (or `reset`).
 ///
-/// Revisions inside `bucket_width` swap the current bucket's contribution,
-/// exactly like [`super::OnBalanceVolume`].
+/// Revisions inside `bucket_width` recompute directly from the sealed snapshot
+/// taken before the live bucket began, avoiding drift or sticky `NaN` on
+/// repeated live revisions, exactly like [`super::OnBalanceVolume`].
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct AccumulationDistribution {
     buckets: FixedTimeBucket,
-    current_contribution: f64,
+    sealed_value: f64,
     value: f64,
 }
 
@@ -32,7 +33,7 @@ impl AccumulationDistribution {
         }
         Ok(Self {
             buckets: FixedTimeBucket::new(bucket_width)?,
-            current_contribution: 0.0,
+            sealed_value: 0.0,
             value: 0.0,
         })
     }
@@ -45,20 +46,24 @@ where
     type Output = f64;
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
-        let update = self.buckets.update(timestamp);
-        if update == BucketUpdate::Replace {
-            self.value -= self.current_contribution;
-        } else {
-            self.current_contribution = 0.0;
+        match self.buckets.update(timestamp) {
+            BucketUpdate::First => {
+                self.sealed_value = 0.0;
+            }
+            BucketUpdate::Append => {
+                self.sealed_value = self.value;
+            }
+            BucketUpdate::Replace => {}
         }
         let (high, low, close, volume) = (input.high(), input.low(), input.close(), input.volume());
-        let clv = if high > low {
-            ((close - low) - (high - close)) / (high - low)
+        let contribution = if high.is_nan() || low.is_nan() || close.is_nan() || volume.is_nan() {
+            f64::NAN
+        } else if high > low {
+            (((close - low) - (high - close)) / (high - low)) * volume
         } else {
             0.0
         };
-        self.current_contribution = clv * volume;
-        self.value += self.current_contribution;
+        self.value = self.sealed_value + contribution;
         self.value
     }
 }
@@ -68,7 +73,7 @@ impl<T> NextBatch<T> for AccumulationDistribution where T: Copy + High + Low + C
 impl Reset for AccumulationDistribution {
     fn reset(&mut self) {
         self.buckets.reset();
-        self.current_contribution = 0.0;
+        self.sealed_value = 0.0;
         self.value = 0.0;
     }
 }
@@ -111,6 +116,51 @@ mod tests {
         assert_eq!(
             adl.next((t + chrono::Duration::days(1), bar(12.0, 10.0, 11.0, 100.0))),
             100.0
+        );
+    }
+
+    #[test]
+    fn sealed_snapshot_recovers_from_huge_and_nan_same_bucket_revisions() {
+        #[derive(Clone, Copy)]
+        struct RawBar(f64, f64, f64, f64);
+        impl High for RawBar {
+            fn high(&self) -> f64 {
+                self.0
+            }
+        }
+        impl Low for RawBar {
+            fn low(&self) -> f64 {
+                self.1
+            }
+        }
+        impl Close for RawBar {
+            fn close(&self) -> f64 {
+                self.2
+            }
+        }
+        impl Volume for RawBar {
+            fn volume(&self) -> f64 {
+                self.3
+            }
+        }
+
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut adl = AccumulationDistribution::default();
+        assert_eq!(adl.next((t, RawBar(12.0, 10.0, 12.0, 1.0))), 1.0);
+        let t1 = t + chrono::Duration::days(1);
+        let _ = adl.next((t1, RawBar(12.0, 10.0, 12.0, 1e16)));
+        assert!(adl
+            .next((
+                t1 + chrono::Duration::hours(1),
+                RawBar(f64::NAN, 10.0, 12.0, 5.0)
+            ))
+            .is_nan());
+        assert_eq!(
+            adl.next((
+                t1 + chrono::Duration::hours(2),
+                RawBar(12.0, 10.0, 12.0, 2.0)
+            )),
+            3.0
         );
     }
 }

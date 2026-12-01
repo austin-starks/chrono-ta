@@ -87,16 +87,28 @@ where
         }
         let (high, low, close) = (input.high(), input.low(), input.close());
         let atr = self.atr.next((timestamp, input));
+        if high.is_nan() || low.is_nan() || close.is_nan() || atr.is_nan() {
+            self.upper = Some(f64::NAN);
+            self.lower = Some(f64::NAN);
+            return SupertrendOutput {
+                value: f64::NAN,
+                direction: self.direction,
+            };
+        }
         let hl2 = (high + low) / 2.0;
         let basic_upper = hl2 + self.multiplier * atr;
         let basic_lower = hl2 - self.multiplier * atr;
 
         self.upper = Some(match self.upper {
-            Some(prev) if self.direction == TrendDirection::Down => basic_upper.min(prev),
+            Some(prev) if self.direction == TrendDirection::Down && prev.is_finite() => {
+                basic_upper.min(prev)
+            }
             _ => basic_upper,
         });
         self.lower = Some(match self.lower {
-            Some(prev) if self.direction == TrendDirection::Up => basic_lower.max(prev),
+            Some(prev) if self.direction == TrendDirection::Up && prev.is_finite() => {
+                basic_lower.max(prev)
+            }
             _ => basic_lower,
         });
 
@@ -238,5 +250,57 @@ mod tests {
 
         assert_eq!(r1, f1);
         assert_eq!(r2, f2);
+    }
+
+    #[test]
+    fn nan_propagates_instead_of_freezing_and_recovers_after_expiry() {
+        #[derive(Clone, Copy)]
+        struct RawBar(f64, f64, f64);
+        impl High for RawBar {
+            fn high(&self) -> f64 {
+                self.0
+            }
+        }
+        impl Low for RawBar {
+            fn low(&self) -> f64 {
+                self.1
+            }
+        }
+        impl Close for RawBar {
+            fn close(&self) -> f64 {
+                self.2
+            }
+        }
+
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut st = Supertrend::new(
+            Duration::from_secs(2 * 86_400),
+            Duration::from_secs(86_400),
+            2.0,
+        )
+        .unwrap();
+
+        let first = st.next((t, RawBar(11.0, 9.0, 10.0)));
+        assert!(first.value.is_finite());
+
+        // Day 1 injects NaN: must emit NaN (not freeze at `first.value`).
+        let nan_out = st.next((t + chrono::Duration::days(1), RawBar(f64::NAN, 9.0, 10.0)));
+        assert!(
+            nan_out.value.is_nan(),
+            "expected NaN, got {}",
+            nan_out.value
+        );
+
+        // Day 2 still has day 1's NaN inside the 2-day ATR window.
+        let still_nan = st.next((t + chrono::Duration::days(2), RawBar(11.0, 9.0, 10.0)));
+        assert!(still_nan.value.is_nan());
+
+        // Day 3 expires day 1's NaN (<= cutoff), recovering finite bands.
+        let recovered = st.next((t + chrono::Duration::days(3), RawBar(11.0, 9.0, 10.0)));
+        assert!(
+            recovered.value.is_finite(),
+            "expected finite recovery, got {}",
+            recovered.value
+        );
     }
 }

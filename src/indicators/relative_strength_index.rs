@@ -35,6 +35,20 @@ impl RelativeStrengthIndex {
             detector: AdaptiveTimeDetector::new(duration),
         })
     }
+
+    /// Create an RSI whose bucket replacement follows `duration`, using an
+    /// explicit smoothing `periods` count (`k = 2 / (periods + 1)`) for both
+    /// gain and loss EMAs (matching [`Ema::with_periods`]).
+    pub fn with_periods(duration: Duration, periods: f64) -> Result<Self> {
+        Ok(Self {
+            duration,
+            up_ema_indicator: Ema::with_periods(duration, periods)?,
+            down_ema_indicator: Ema::with_periods(duration, periods)?,
+            prev_val: None,
+            current_val: None,
+            detector: AdaptiveTimeDetector::new(duration),
+        })
+    }
 }
 
 impl Next<f64> for RelativeStrengthIndex {
@@ -133,11 +147,9 @@ impl NextBatch<f64> for RelativeStrengthIndex {
         let avg_ups = self.up_ema_indicator.next_batch(&gain_inputs);
         let avg_downs = self.down_ema_indicator.next_batch(&loss_inputs);
 
-        // Commit RSI's detector + prev_val. The EMAs already committed
-        // their own state inside `next_batch`.
-        for &(ts, _) in inputs {
-            self.detector.should_replace(ts);
-        }
+        // Commit RSI's detector + prev_val. `probe` already walked `inputs`,
+        // and the EMAs already committed their own state inside `next_batch`.
+        self.detector = probe;
         self.prev_val = match n {
             1 => self.current_val.or(self.prev_val),
             _ => Some(inputs[n - 2].1),
@@ -184,9 +196,13 @@ impl Default for RelativeStrengthIndex {
 
 impl fmt::Display for RelativeStrengthIndex {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // Change: Calculate days from seconds
-        let days = self.duration.as_secs() / 86400;
-        write!(f, "RSI({} days)", days)
+        let secs = self.duration.as_secs();
+        let days = secs / 86400;
+        if days > 0 && secs.is_multiple_of(86400) {
+            write!(f, "RSI({} days)", days)
+        } else {
+            write!(f, "RSI({}s)", secs)
+        }
     }
 }
 
@@ -287,6 +303,44 @@ mod tests {
     fn test_display() {
         let rsi = RelativeStrengthIndex::new(Duration::from_secs(16 * 86400)).unwrap(); // 16 days
         assert_eq!(format!("{}", rsi), "RSI(16 days)");
+        let intraday = RelativeStrengthIndex::new(Duration::from_secs(900)).unwrap();
+        assert_eq!(format!("{}", intraday), "RSI(900s)");
+        let mixed = RelativeStrengthIndex::new(Duration::from_secs(90_000)).unwrap();
+        assert_eq!(format!("{}", mixed), "RSI(90000s)");
+    }
+
+    #[test]
+    fn test_with_periods_explicit_smoothing_and_batch_parity() {
+        assert!(RelativeStrengthIndex::with_periods(Duration::from_secs(0), 3.0).is_err());
+        assert!(RelativeStrengthIndex::with_periods(Duration::from_secs(900), 0.5).is_err());
+        assert!(RelativeStrengthIndex::with_periods(Duration::from_secs(900), f64::NAN).is_err());
+        assert!(
+            RelativeStrengthIndex::with_periods(Duration::from_secs(900), f64::INFINITY).is_err()
+        );
+
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let inputs = [
+            (base, 10.0),
+            (base + chrono::Duration::minutes(5), 10.5),
+            (base + chrono::Duration::minutes(10), 10.0),
+            (base + chrono::Duration::minutes(15), 9.5),
+        ];
+
+        // 15-minute window of 5-minute bars with periods=3.0 (k=0.5) must match
+        // a 3-day daily RSI (k=0.5) on the same price series.
+        let mut rsi_scalar =
+            RelativeStrengthIndex::with_periods(Duration::from_secs(900), 3.0).unwrap();
+        let mut rsi_batch =
+            RelativeStrengthIndex::with_periods(Duration::from_secs(900), 3.0).unwrap();
+        let scalar: Vec<f64> = inputs.iter().map(|&inp| rsi_scalar.next(inp)).collect();
+        let batch = rsi_batch.next_batch(&inputs);
+        assert_eq!(scalar[0], 50.0);
+        assert_eq!(scalar[1].round(), 100.0);
+        assert_eq!(scalar[2].round(), 33.0);
+        assert_eq!(scalar[3].round(), 14.0);
+        for (s, b) in scalar.iter().zip(batch.iter()) {
+            assert!((s - b).abs() < 1e-12, "scalar={s} batch={b}");
+        }
     }
 
     /// SIMD `next_batch` must agree with repeated scalar `next` calls

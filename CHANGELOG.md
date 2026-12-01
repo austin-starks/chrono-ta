@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0.3
+
+- Preserve finite peak-to-trough declines after an infinite observation. Keep variance and rolling standard deviation centered throughout both passes and sliding updates for closely spaced prices with large offsets.
+
+- Fixed backward-in-time `NaN`/`±Inf` leakage in `simd::ema::ema_continuation_into` by falling back to the exact scalar recurrence on any 4-wide chunk touching non-finite values.
+- Fixed `NaN` handling in `Maximum` and `Minimum` monotonic deques so `NaN` propagates while inside the active window (matching `StandardDeviation`) and exact finite extrema recover once all `NaN`s expire, without debug panics or stale release results.
+- Aligned `Minimum`'s window-expiry predicate (`<= cutoff`, half-open `(t - duration, t]`) with `Maximum` and the other rolling-window indicators, and documented closed `[t - duration, t]` anchor retention on `RateOfChange`, `MaxDrawdown`, and `MaxDrawup`.
+- Fixed `KeltnerChannel` so its middle EMA leg uses the same `FixedTimeBucket(bucket_width)` cadence and `length / bucket_width` period count as its ATR leg.
+- Fixed `RollingVwap` zero-volume dust blowup and added drift/cancellation/non-finite resync across `RollingVwap`, `RollingSum`, `SimpleMovingAverage`, `AverageTrueRange`, `MeanAbsoluteDeviation`, `CommodityChannelIndex`, `ChaikinMoneyFlow`, and `MoneyFlowIndex`, plus `[-1.0, 1.0]` clamping and non-positive volume guards in `ChaikinMoneyFlow`.
+- Switched `simd::reductions::variance` to SIMD shifted two-pass `(x - mean)^2` clamped at `>= 0.0`, and hardened `simd::rolling::{rolling_mean_into, rolling_std_into}` against cancellation and sticky `NaN` after window expiry.
+- Guarded non-positive denominators in `MaxDrawdown` and `MaxDrawup` (`DrawdownAgg` / `DrawupAgg`) and documented their positive-price domain.
+- Validated `conversion <= base <= span` (and `bucket_width <= conversion`) in `IchimokuCloud::new`, `.is_finite()` in `DataItemBuilder::build` and `BollingerBands::new`, `div_euclid` for pre-1970 timestamps in `AdaptiveTimeDetector`, and `Option<i128>` panic-free bucketing in `FixedTimeBucket`.
+- Fixed `ParabolicSar` Wilder reversal clamping against current/prior high/low and replaced per-bar `Vec` allocations with fixed stack `[f64; 2]` storage; fixed `Supertrend` to propagate `NaN` instead of freezing on the last finite band; switched `OnBalanceVolume`, `AccumulationDistribution`, and `AnchoredVwap` to `sealed_value` snapshots.
+- Added `RelativeStrengthIndex::with_periods(duration, periods)`, fixed `Display` `"0 days"` formatting for sub-day `RelativeStrengthIndex` and `Minimum`, eliminated redundant detector scans in `EMA::next_batch` and `RSI::next_batch`, gated `chrono/serde` behind the optional `serde` feature, and removed dead `src/helpers.rs`.
+
 ## 3.0.2 - 2026-12-01
 
 - Added `ExponentialMovingAverage::with_periods(duration, periods)` so callers with an explicit observation cadence (e.g. 5-minute bars over a 15-minute window or 1-minute bars under 5 minutes) can specify exact smoothing periods directly while preserving `duration`-driven bucket replacement.

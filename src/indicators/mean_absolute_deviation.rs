@@ -53,9 +53,7 @@ impl MeanAbsoluteDeviation {
             .front()
             .is_some_and(|&(time, _)| timestamp_nanos(time) <= cutoff_nanos)
         {
-            if let Some((_, value)) = self.window.pop_front() {
-                self.sum -= value;
-            }
+            self.window.pop_front();
         }
         if self.window.is_empty() {
             self.sum = 0.0;
@@ -75,29 +73,36 @@ impl Next<f64> for MeanAbsoluteDeviation {
 
         if should_replace && !self.window.is_empty() {
             // Replace the last value in the same time bucket
-            if let Some((_, old_value)) = self.window.pop_back() {
-                self.sum -= old_value;
-            }
-            if self.window.is_empty() {
-                self.sum = 0.0;
-            }
+            self.window.pop_back();
         }
 
         self.window.push_back((timestamp, value));
-        self.sum += value;
 
-        let mean = self.sum / self.window.len() as f64;
+        // MAD already performs an O(window) pass over `self.window`, so compute
+        // the shifted mean directly from `self.window` (keeping `self.sum` in
+        // sync) to eliminate running-sum drift, outlier loss, and NaN poisoning.
+        if self.window.is_empty() {
+            self.sum = 0.0;
+            return 0.0;
+        }
+
+        let n = self.window.len() as f64;
+        let anchor = self.window[0].1;
+        let mut shifted_sum = 0.0;
+        let mut raw_sum = 0.0;
+        for &(_, val) in &self.window {
+            shifted_sum += val - anchor;
+            raw_sum += val;
+        }
+        self.sum = raw_sum;
+        let mean = anchor + shifted_sum / n;
 
         let mut mad = 0.0;
         for &(_, val) in &self.window {
             mad += (val - mean).abs();
         }
 
-        if self.window.is_empty() {
-            0.0
-        } else {
-            mad / self.window.len() as f64
-        }
+        mad / n
     }
 }
 

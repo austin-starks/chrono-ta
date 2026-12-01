@@ -28,14 +28,24 @@ pub struct MoneyFlowIndex {
     bars: VecDeque<(DateTime<Utc>, f64, f64)>,
     /// Signed money flow per bar, parallel to `bars`: +tp×vol when the
     /// typical rose vs its in-window predecessor, −tp×vol when it fell, 0
-    /// for the window front (nothing before it) and flat bars. The front
-    /// entry is always 0 — expiry re-zeroes the new front.
+    /// for the window front (nothing before it) and flat bars, `NaN` when the
+    /// bar or its predecessor was `NaN`.
     contrib: VecDeque<f64>,
     positive: f64,
     negative: f64,
     /// Bars with strictly negative flow. Zero ⟺ the rescan sum is exactly
     /// 0, which the running `negative` can miss by float dust.
     down_count: usize,
+    /// Number of `NaN` entries currently in `contrib`. Transient; rebuilt after
+    /// deserialization alongside exact sums.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    nan_count: usize,
+    /// Number of eviction/replacement mutations since the last exact resync.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
+    /// False after deserialization until transient counters and sums are synced.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    stats_synced: bool,
 }
 
 impl MoneyFlowIndex {
@@ -51,21 +61,65 @@ impl MoneyFlowIndex {
             positive: 0.0,
             negative: 0.0,
             down_count: 0,
+            nan_count: 0,
+            ops_since_recompute: 0,
+            stats_synced: true,
         })
     }
 
+    fn recompute_totals(&mut self) {
+        let mut pos = 0.0;
+        let mut neg = 0.0;
+        let mut down = 0usize;
+        let mut nans = 0usize;
+        for &c in &self.contrib {
+            if c.is_nan() {
+                nans += 1;
+            } else if c > 0.0 {
+                pos += c;
+            } else if c < 0.0 {
+                neg -= c;
+                down += 1;
+            }
+        }
+        self.positive = pos;
+        self.negative = neg;
+        self.down_count = down;
+        self.nan_count = nans;
+        self.ops_since_recompute = 0;
+        self.stats_synced = true;
+    }
+
     fn add_counted(&mut self, c: f64) {
+        if c.is_nan() {
+            self.nan_count += 1;
+            return;
+        }
         self.add_contrib(c);
         if c < 0.0 {
             self.down_count += 1;
         }
     }
 
-    fn remove_counted(&mut self, c: f64) {
+    fn remove_counted(&mut self, c: f64) -> bool {
+        if c.is_nan() {
+            self.nan_count = self.nan_count.saturating_sub(1);
+            self.ops_since_recompute += 1;
+            return false;
+        }
+        let old_pos = self.positive;
+        let old_neg = self.negative;
         self.remove_contrib(c);
         if c < 0.0 {
             self.down_count = self.down_count.saturating_sub(1);
         }
+        self.ops_since_recompute += 1;
+        !self.positive.is_finite()
+            || !self.negative.is_finite()
+            || self.positive < 0.0
+            || self.negative < 0.0
+            || (old_pos > 0.0 && self.positive < 0.25 * old_pos)
+            || (old_neg > 0.0 && self.negative < 0.25 * old_neg)
     }
 
     fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
@@ -89,6 +143,12 @@ impl MoneyFlowIndex {
     }
 
     fn classify(new_tp: f64, prev_tp: Option<f64>, volume: f64) -> f64 {
+        if new_tp.is_nan() || volume.is_nan() || prev_tp.is_some_and(f64::is_nan) {
+            return f64::NAN;
+        }
+        if volume <= 0.0 {
+            return 0.0;
+        }
         match prev_tp {
             Some(prev) if new_tp > prev => new_tp * volume,
             Some(prev) if new_tp < prev => -(new_tp * volume),
@@ -96,8 +156,9 @@ impl MoneyFlowIndex {
         }
     }
 
-    fn remove_expired(&mut self, now: DateTime<Utc>) {
+    fn remove_expired(&mut self, now: DateTime<Utc>) -> bool {
         let cutoff = self.cutoff_nanos(now);
+        let mut need_resync = false;
         while self
             .bars
             .front()
@@ -105,14 +166,35 @@ impl MoneyFlowIndex {
         {
             self.bars.pop_front();
             if let Some(c) = self.contrib.pop_front() {
-                self.remove_counted(c);
+                need_resync |= self.remove_counted(c);
             }
         }
-        // The expired front was the new front's classifier: it contributes 0 now.
-        if let Some(c) = self.contrib.front().copied() {
-            self.remove_counted(c);
-            self.contrib[0] = 0.0;
+        // The expired front was the new front's classifier: reclassify the new
+        // front with no predecessor (0.0 for finite bars, NaN if the front bar
+        // itself is NaN).
+        if let (Some(&(_, front_tp, front_vol)), Some(old_c)) =
+            (self.bars.front(), self.contrib.front().copied())
+        {
+            let new_front_c = if front_tp.is_nan() || front_vol.is_nan() {
+                f64::NAN
+            } else {
+                0.0
+            };
+            if old_c.to_bits() != new_front_c.to_bits() {
+                need_resync |= self.remove_counted(old_c);
+                self.contrib[0] = new_front_c;
+                self.add_counted(new_front_c);
+            }
         }
+        if self.bars.is_empty() {
+            self.positive = 0.0;
+            self.negative = 0.0;
+            self.down_count = 0;
+            self.nan_count = 0;
+            self.ops_since_recompute = 0;
+            need_resync = false;
+        }
+        need_resync
     }
 }
 
@@ -123,20 +205,48 @@ where
     type Output = f64;
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
+        if !self.stats_synced {
+            self.recompute_totals();
+        }
+
         let update = self.buckets.update(timestamp);
+        let mut need_resync = false;
         if update == BucketUpdate::Replace {
             self.bars.pop_back();
             if let Some(c) = self.contrib.pop_back() {
-                self.remove_counted(c);
+                need_resync |= self.remove_counted(c);
+            }
+            if self.bars.is_empty() {
+                self.positive = 0.0;
+                self.negative = 0.0;
+                self.down_count = 0;
+                self.nan_count = 0;
+                self.ops_since_recompute = 0;
+                need_resync = false;
             }
         }
         let typical = (input.high() + input.low() + input.close()) / 3.0;
+        let volume = input.volume();
         let prev_tp = self.bars.back().map(|(_, tp, _)| *tp);
-        let c = Self::classify(typical, prev_tp, input.volume());
+        let c = Self::classify(typical, prev_tp, volume);
         self.add_counted(c);
-        self.bars.push_back((timestamp, typical, input.volume()));
+        self.bars.push_back((timestamp, typical, volume));
         self.contrib.push_back(c);
-        self.remove_expired(timestamp);
+        need_resync |= self.remove_expired(timestamp);
+
+        if need_resync
+            || (!self.positive.is_finite() && c.is_finite())
+            || (!self.negative.is_finite() && c.is_finite())
+            || self.positive < 0.0
+            || self.negative < 0.0
+            || self.ops_since_recompute >= self.bars.len().max(64)
+        {
+            self.recompute_totals();
+        }
+
+        if self.nan_count > 0 {
+            return f64::NAN;
+        }
 
         // `down_count` is exact where the running sum can carry dust: no
         // down-flow bars ⟺ the definitional sum is exactly 0 ⟹ 100.0.
@@ -166,6 +276,9 @@ impl Reset for MoneyFlowIndex {
         self.positive = 0.0;
         self.negative = 0.0;
         self.down_count = 0;
+        self.nan_count = 0;
+        self.ops_since_recompute = 0;
+        self.stats_synced = true;
     }
 }
 

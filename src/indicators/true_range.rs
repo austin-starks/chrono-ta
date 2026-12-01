@@ -53,9 +53,15 @@ impl TrueRange {
 
         let intrabar = high - low;
         let value = match self.previous_close {
-            Some(previous_close) => intrabar
-                .max((high - previous_close).abs())
-                .max((low - previous_close).abs()),
+            Some(previous_close) => {
+                let high_prev = (high - previous_close).abs();
+                let low_prev = (low - previous_close).abs();
+                if intrabar.is_nan() || high_prev.is_nan() || low_prev.is_nan() {
+                    f64::NAN
+                } else {
+                    intrabar.max(high_prev).max(low_prev)
+                }
+            }
             None => intrabar,
         };
         (value, update)

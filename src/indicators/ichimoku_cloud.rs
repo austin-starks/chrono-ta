@@ -65,6 +65,8 @@ impl IchimokuCloud {
             || span.is_zero()
             || bucket_width.is_zero()
             || bucket_width > conversion
+            || conversion > base
+            || base > span
         {
             return Err(TaError::InvalidParameter);
         }
@@ -301,5 +303,28 @@ mod tests {
                 assert_eq!(got.chikou, c, "chikou mismatch (day={day})");
             }
         }
+    }
+
+    #[test]
+    fn rejects_unordered_window_parameters() {
+        let d = |days: u64| Duration::from_secs(days * 86_400);
+        assert_eq!(
+            IchimokuCloud::new(d(10), d(5), d(20), d(1)).unwrap_err(),
+            TaError::InvalidParameter
+        );
+        assert_eq!(
+            IchimokuCloud::new(d(5), d(20), d(10), d(1)).unwrap_err(),
+            TaError::InvalidParameter
+        );
+        assert_eq!(
+            IchimokuCloud::new(d(20), d(20), d(10), d(1)).unwrap_err(),
+            TaError::InvalidParameter
+        );
+        assert_eq!(
+            IchimokuCloud::new(d(2), d(5), d(10), d(3)).unwrap_err(),
+            TaError::InvalidParameter
+        );
+        assert!(IchimokuCloud::new(d(9), d(26), d(52), d(1)).is_ok());
+        assert!(IchimokuCloud::new(d(5), d(5), d(5), d(5)).is_ok());
     }
 }

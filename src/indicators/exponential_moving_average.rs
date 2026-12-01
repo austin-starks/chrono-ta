@@ -186,11 +186,8 @@ impl NextBatch<f64> for ExponentialMovingAverage {
             self.current = *out.last().expect("len > 0");
         }
 
-        // Commit the detector walk so subsequent `next` calls see the
-        // correct frequency-detection state.
-        for &(ts, _) in inputs {
-            self.detector.should_replace(ts);
-        }
+        // Commit the probed detector walk directly (avoiding a second O(n) pass).
+        self.detector = probe;
         self.last_value = values[values.len() - 1];
 
         out
@@ -567,5 +564,47 @@ mod tests {
         );
         // Next 5-minute candle applies k = 0.5.
         assert!((ema.next((base + chrono::Duration::minutes(5), 110.0)) - 106.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_next_batch_matches_streaming_on_nan_and_inf_without_backward_leak() {
+        use chrono::TimeZone;
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let duration = Duration::from_secs(5 * 86_400);
+
+        for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for pos in 0..8 {
+                let mut inputs: Vec<(DateTime<Utc>, f64)> = (0..8)
+                    .map(|i| (start + chrono::Duration::days(i as i64), 100.0 + i as f64))
+                    .collect();
+                inputs[pos].1 = special;
+
+                let mut streaming = ExponentialMovingAverage::new(duration).unwrap();
+                let mut batched = ExponentialMovingAverage::new(duration).unwrap();
+
+                let s_out: Vec<f64> = inputs.iter().map(|&inp| streaming.next(inp)).collect();
+                let b_out = batched.next_batch(&inputs);
+
+                for i in 0..inputs.len() {
+                    if i < pos {
+                        assert!(
+                            b_out[i].is_finite(),
+                            "special={special} at pos={pos} leaked backward into index {i}"
+                        );
+                    }
+                    if s_out[i].is_nan() {
+                        assert!(b_out[i].is_nan());
+                    } else {
+                        assert!(
+                            s_out[i] == b_out[i]
+                                || (s_out[i] - b_out[i]).abs() <= 1e-12 * s_out[i].abs().max(1.0),
+                            "mismatch at pos={pos} idx={i}: streaming={} batch={}",
+                            s_out[i],
+                            b_out[i]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

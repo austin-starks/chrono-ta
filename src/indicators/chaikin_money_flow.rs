@@ -29,6 +29,9 @@ pub struct ChaikinMoneyFlow {
     /// Bars with exactly zero volume. All-zero ⟺ the rescan volume sum is
     /// exactly 0, which the running `vol_sum` can miss by float dust.
     zero_vol: usize,
+    /// Number of eviction/replacement mutations since the last exact resync.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
 }
 
 impl ChaikinMoneyFlow {
@@ -43,11 +46,29 @@ impl ChaikinMoneyFlow {
             flow_sum: 0.0,
             vol_sum: 0.0,
             zero_vol: 0,
+            ops_since_recompute: 0,
         })
     }
 
     fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
         super::cutoff_nanos(now, self.window)
+    }
+
+    fn recompute_totals(&mut self) {
+        let mut flow = 0.0;
+        let mut vol = 0.0;
+        let mut zero_vol = 0usize;
+        for &(_, mfv, v) in &self.bars {
+            flow += mfv;
+            vol += v;
+            if v == 0.0 {
+                zero_vol += 1;
+            }
+        }
+        self.flow_sum = flow;
+        self.vol_sum = vol;
+        self.zero_vol = zero_vol;
+        self.ops_since_recompute = 0;
     }
 
     fn add_bar(&mut self, mfv: f64, vol: f64) {
@@ -58,25 +79,42 @@ impl ChaikinMoneyFlow {
         }
     }
 
-    fn remove_bar(&mut self, mfv: f64, vol: f64) {
+    fn remove_bar(&mut self, mfv: f64, vol: f64) -> bool {
+        let old_flow = self.flow_sum;
+        let old_vol = self.vol_sum;
         self.flow_sum -= mfv;
         self.vol_sum -= vol;
         if vol == 0.0 {
             self.zero_vol = self.zero_vol.saturating_sub(1);
         }
+        self.ops_since_recompute += 1;
+        !self.flow_sum.is_finite()
+            || !self.vol_sum.is_finite()
+            || self.vol_sum < 0.0
+            || (old_vol > 0.0 && self.vol_sum < 0.25 * old_vol)
+            || (old_flow.abs() > 0.0 && self.flow_sum.abs() < 0.25 * old_flow.abs())
     }
 
-    fn remove_expired(&mut self, now: DateTime<Utc>) {
+    fn remove_expired(&mut self, now: DateTime<Utc>) -> bool {
         let cutoff = self.cutoff_nanos(now);
+        let mut need_resync = false;
         while self
             .bars
             .front()
             .is_some_and(|&(ts, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             if let Some((_, mfv, vol)) = self.bars.pop_front() {
-                self.remove_bar(mfv, vol);
+                need_resync |= self.remove_bar(mfv, vol);
             }
         }
+        if self.bars.is_empty() {
+            self.flow_sum = 0.0;
+            self.vol_sum = 0.0;
+            self.zero_vol = 0;
+            self.ops_since_recompute = 0;
+            need_resync = false;
+        }
+        need_resync
     }
 }
 
@@ -88,26 +126,56 @@ where
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let update = self.buckets.update(timestamp);
+        let mut need_resync = false;
         if update == BucketUpdate::Replace {
             if let Some((_, mfv, vol)) = self.bars.pop_back() {
-                self.remove_bar(mfv, vol);
+                need_resync |= self.remove_bar(mfv, vol);
+            }
+            if self.bars.is_empty() {
+                self.flow_sum = 0.0;
+                self.vol_sum = 0.0;
+                self.zero_vol = 0;
+                self.ops_since_recompute = 0;
+                need_resync = false;
             }
         }
         let (high, low, close, volume) = (input.high(), input.low(), input.close(), input.volume());
-        let clv = if high > low {
-            ((close - low) - (high - close)) / (high - low)
+        let (mfv, vol) = if high.is_nan() || low.is_nan() || close.is_nan() || volume.is_nan() {
+            (f64::NAN, f64::NAN)
+        } else if volume <= 0.0 {
+            (0.0, 0.0)
         } else {
-            0.0
+            let clv = if high > low {
+                (((close - low) - (high - close)) / (high - low)).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            (clv * volume, volume)
         };
-        let (mfv, vol) = (clv * volume, volume);
         self.add_bar(mfv, vol);
         self.bars.push_back((timestamp, mfv, vol));
-        self.remove_expired(timestamp);
+        need_resync |= self.remove_expired(timestamp);
 
-        if self.zero_vol == self.bars.len() {
+        if need_resync
+            || (!self.flow_sum.is_finite() && mfv.is_finite())
+            || (!self.vol_sum.is_finite() && vol.is_finite())
+            || self.vol_sum < 0.0
+            || self.ops_since_recompute >= self.bars.len().max(64)
+        {
+            self.recompute_totals();
+        }
+
+        if !self.flow_sum.is_finite() || !self.vol_sum.is_finite() {
+            let raw = self.flow_sum / self.vol_sum;
+            if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                raw
+            }
+        } else if self.zero_vol == self.bars.len() || self.vol_sum <= 0.0 {
             0.0
         } else {
-            self.flow_sum / self.vol_sum
+            (self.flow_sum / self.vol_sum).clamp(-1.0, 1.0)
         }
     }
 }
@@ -121,6 +189,7 @@ impl Reset for ChaikinMoneyFlow {
         self.flow_sum = 0.0;
         self.vol_sum = 0.0;
         self.zero_vol = 0;
+        self.ops_since_recompute = 0;
     }
 }
 

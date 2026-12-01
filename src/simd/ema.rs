@@ -83,12 +83,36 @@ pub fn ema_continuation_into(values: &[f64], k: f64, s_prev: f64, out: &mut [f64
     let mut s_prev = s_prev;
     let n = values.len();
     let mut i = 0;
+    let k_finite = k.is_finite() && a4.is_finite();
 
     while i + LANES <= n {
-        let x0 = f64x4::splat(values[i]);
-        let x1 = f64x4::splat(values[i + 1]);
-        let x2 = f64x4::splat(values[i + 2]);
-        let x3 = f64x4::splat(values[i + 3]);
+        let v0 = values[i];
+        let v1 = values[i + 1];
+        let v2 = values[i + 2];
+        let v3 = values[i + 3];
+
+        // Avoid backward-in-time NaN/Inf leakage from `0.0 * NaN` / `0.0 * ±Inf`
+        // in the upper triangle of the block matrix by falling back to the exact
+        // scalar recurrence for any chunk touching non-finite values.
+        if !k_finite
+            || !s_prev.is_finite()
+            || !v0.is_finite()
+            || !v1.is_finite()
+            || !v2.is_finite()
+            || !v3.is_finite()
+        {
+            for j in 0..LANES {
+                s_prev = k * values[i + j] + a * s_prev;
+                out[i + j] = s_prev;
+            }
+            i += LANES;
+            continue;
+        }
+
+        let x0 = f64x4::splat(v0);
+        let x1 = f64x4::splat(v1);
+        let x2 = f64x4::splat(v2);
+        let x3 = f64x4::splat(v3);
 
         let xc = x0 * col0 + x1 * col1 + x2 * col2 + x3 * col3;
         let block = k_vec * xc + a_powers * f64x4::splat(s_prev);
@@ -242,6 +266,65 @@ mod tests {
                 a,
                 b
             );
+        }
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_leak_backward_and_match_scalar_bit_for_bit() {
+        for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for pos in 0..9 {
+                let mut values = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+                values[pos] = special;
+                let k = 0.25;
+
+                let scalar = ema_scalar(&values, k);
+                let simd = ema(&values, k);
+                assert_eq!(scalar.len(), simd.len());
+                for i in 0..values.len() {
+                    if i < pos {
+                        assert!(
+                            simd[i].is_finite(),
+                            "non-finite value at pos={pos} ({special}) leaked backward to index {i}: {}",
+                            simd[i]
+                        );
+                    }
+                    if scalar[i].is_nan() {
+                        assert!(
+                            simd[i].is_nan(),
+                            "pos={pos} special={special} index={i}: expected NaN, got {}",
+                            simd[i]
+                        );
+                    } else {
+                        let diff = (simd[i] - scalar[i]).abs();
+                        assert!(
+                            simd[i] == scalar[i] || diff <= 1e-12 * scalar[i].abs().max(1.0),
+                            "pos={pos} special={special} index={i}: simd={} scalar={}",
+                            simd[i],
+                            scalar[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_with_non_finite_s_prev_matches_scalar() {
+        let values = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let k = 0.5;
+        let a = 1.0 - k;
+        for s_prev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut out = vec![0.0; values.len()];
+            ema_continuation_into(&values, k, s_prev, &mut out);
+            let mut s = s_prev;
+            for (i, &v) in values.iter().enumerate() {
+                s = k * v + a * s;
+                if s.is_nan() {
+                    assert!(out[i].is_nan());
+                } else {
+                    assert_eq!(out[i], s);
+                }
+            }
         }
     }
 }

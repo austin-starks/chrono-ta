@@ -9,6 +9,16 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Rolling maximum over a half-open elapsed-time window `(t - duration, t]`.
+///
+/// Observations at or older than `t - duration` expire before the maximum is
+/// computed (matching [`Minimum`](crate::indicators::Minimum),
+/// [`SimpleMovingAverage`](crate::indicators::SimpleMovingAverage), and
+/// [`StandardDeviation`](crate::indicators::StandardDeviation)).
+///
+/// If any active observation in the window is `NaN`, [`Next::next`] returns
+/// `NaN` until all `NaN` observations expire or are replaced in the same bucket,
+/// after which exact finite maxima resume automatically.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct Maximum {
@@ -26,14 +36,21 @@ pub struct Maximum {
     /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
     cached_window: Option<i128>,
-    /// Monotonic-decreasing candidate deque mirroring `window`: entries run in
-    /// increasing time (front oldest) and strictly decreasing value, so
-    /// `front()` is always the max over the current window. Lets `next()` read
-    /// the max in O(1) amortized instead of an O(window) `find_max_value` scan.
-    /// Transient — rebuilt defensively after a deserialize. Never a persisted
-    /// contract (skipped in serde; the outer config re-derives ta state via warmup).
+    /// Monotonic-decreasing candidate deque mirroring non-`NaN` sealed points
+    /// in `window`: entries run in increasing time (front oldest) and strictly
+    /// decreasing value, so `front()` is always the max over sealed points.
+    /// Lets `next()` read the max in O(1) amortized instead of an O(window)
+    /// scan. Transient — rebuilt defensively after a deserialize.
     #[cfg_attr(feature = "serde", serde(skip))]
     mono: VecDeque<(i128, f64)>,
+    /// Number of `NaN` entries currently in `window`. Transient; rebuilt after
+    /// deserialization alongside `mono`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    nan_count: usize,
+    /// False after deserialization until `window_nanos`, `mono`, and
+    /// `nan_count` have been rebuilt from `window`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    transients_synced: bool,
 }
 
 impl Maximum {
@@ -53,6 +70,8 @@ impl Maximum {
                 detector: AdaptiveTimeDetector::new(duration),
                 cached_window: None,
                 mono: VecDeque::new(),
+                nan_count: 0,
+                transients_synced: true,
             })
         }
     }
@@ -61,22 +80,31 @@ impl Maximum {
     /// `debug_assert` in `next()`; compiled out of release builds.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     fn find_max_value(&self) -> f64 {
-        self.window
-            .iter()
-            .map(|&(_, val)| val)
-            .fold(f64::NEG_INFINITY, f64::max)
+        let mut max = f64::NEG_INFINITY;
+        for &(_, val) in &self.window {
+            if val.is_nan() {
+                return f64::NAN;
+            }
+            max = max.max(val);
+        }
+        max
     }
 
-    /// Rebuild `mono` from the *sealed* points — every point except the current
-    /// (newest) one, i.e. `window[..len-1]` — in O(n). Called defensively after
-    /// a deserialize, where `mono` deserializes empty while `window` is populated.
+    /// Rebuild `window_nanos`, `mono`, and `nan_count` from `window` in O(n).
+    /// Called defensively after a deserialize, where transient fields default
+    /// to empty/false while `window` is populated.
     fn rebuild_transients(&mut self) {
         self.window_nanos.clear();
         self.mono.clear();
+        self.nan_count = 0;
         let sealed_len = self.window.len().saturating_sub(1);
         for (index, &(timestamp, value)) in self.window.iter().enumerate() {
             let ts_nanos = timestamp_nanos(timestamp);
             self.window_nanos.push_back(ts_nanos);
+            if value.is_nan() {
+                self.nan_count += 1;
+                continue;
+            }
             if index >= sealed_len {
                 continue;
             }
@@ -85,6 +113,7 @@ impl Maximum {
             }
             self.mono.push_back((ts_nanos, value));
         }
+        self.transients_synced = true;
     }
 
     fn remove_old_data(&mut self, current_nanos: i128) {
@@ -97,7 +126,11 @@ impl Maximum {
             .front()
             .is_some_and(|&timestamp_nanos| timestamp_nanos <= cutoff_nanos)
         {
-            self.window.pop_front();
+            if let Some((_, evicted)) = self.window.pop_front() {
+                if evicted.is_nan() {
+                    self.nan_count = self.nan_count.saturating_sub(1);
+                }
+            }
             self.window_nanos.pop_front();
         }
         // Evict the same expired points from the candidate deque (identical
@@ -123,13 +156,9 @@ impl Next<f64> for Maximum {
     type Output = f64;
 
     fn next(&mut self, (timestamp, value): (DateTime<Utc>, f64)) -> Self::Output {
-        // Resync the transient candidate deque after a deserialize (window
-        // populated from a snapshot, mono defaulted empty). Invariant otherwise:
-        // mono is non-empty iff window has >= 2 points, so this fires only
-        // post-deserialize.
-        if self.window_nanos.len() != self.window.len()
-            || (self.mono.is_empty() && self.window.len() > 1)
-        {
+        // Resync transient state after deserialization (where `transients_synced`
+        // defaults to false while `window` is populated).
+        if !self.transients_synced || self.window_nanos.len() != self.window.len() {
             self.rebuild_transients();
         }
 
@@ -146,41 +175,54 @@ impl Next<f64> for Maximum {
             // and is deliberately NOT in `mono` (which holds only the *sealed*
             // points — everything except the current one), so there is no
             // candidate-deque surgery to do. This is the O(1) intraday hot path.
-            if !self.window.is_empty() {
-                self.window.pop_back();
+            if let Some((_, replaced)) = self.window.pop_back() {
+                if replaced.is_nan() {
+                    self.nan_count = self.nan_count.saturating_sub(1);
+                }
                 self.window_nanos.pop_back();
             }
         } else if let (Some(&(_, sealed_value)), Some(&sealed_nanos)) =
             (self.window.back(), self.window_nanos.back())
         {
             // New bucket: the point that was current becomes permanent. Seal it
-            // into the monotonic deque now, dropping dominated tail candidates
-            // (any tail value <= it can never again be the max while it is
-            // in-window, since it is newer).
-            while self.mono.back().is_some_and(|&(_, bv)| bv <= sealed_value) {
-                self.mono.pop_back();
+            // into the monotonic deque now (skipping `NaN`, which is tracked via
+            // `nan_count`), dropping dominated tail candidates.
+            if !sealed_value.is_nan() {
+                while self.mono.back().is_some_and(|&(_, bv)| bv <= sealed_value) {
+                    self.mono.pop_back();
+                }
+                self.mono.push_back((sealed_nanos, sealed_value));
             }
-            self.mono.push_back((sealed_nanos, sealed_value));
         }
 
         // The new point becomes the current (newest) point. It stays OUT of
         // `mono` until a later new-bucket tick seals it.
         self.window.push_back((timestamp, value));
         self.window_nanos.push_back(ts_nanos);
+        if value.is_nan() {
+            self.nan_count += 1;
+        }
 
-        // O(1) max = max(best sealed candidate, current point). In debug builds,
-        // cross-check against the authoritative scan so any desync fails loudly
-        // under the existing + differential tests.
-        let max = match (self.mono.front(), self.window.back()) {
-            (Some(&(_, s)), Some(&(_, c))) => s.max(c),
-            (None, Some(&(_, c))) => c,
-            (Some(&(_, s)), None) => s,
-            (None, None) => f64::NEG_INFINITY,
+        // O(1) max = max(best sealed candidate, current point), preserving `NaN`
+        // while any `NaN` remains inside the active window.
+        let max = if self.nan_count > 0 {
+            f64::NAN
+        } else {
+            match (self.mono.front(), self.window.back()) {
+                (Some(&(_, s)), Some(&(_, c))) => s.max(c),
+                (None, Some(&(_, c))) => c,
+                (Some(&(_, s)), None) => s,
+                (None, None) => f64::NEG_INFINITY,
+            }
         };
-        debug_assert_eq!(
+        debug_assert!(
+            {
+                let expected = self.find_max_value();
+                (max.is_nan() && expected.is_nan()) || max == expected
+            },
+            "monotonic max desynced from window scan: got {}, expected {}",
             max,
-            self.find_max_value(),
-            "monotonic max desynced from window scan"
+            self.find_max_value()
         );
         max
     }
@@ -193,6 +235,8 @@ impl Reset for Maximum {
         self.window.clear();
         self.window_nanos.clear();
         self.mono.clear();
+        self.nan_count = 0;
+        self.transients_synced = true;
         self.detector.reset();
     }
 }
@@ -395,6 +439,84 @@ mod tests {
         assert_eq!(
             bincode::serialize(&resumed).unwrap(),
             bincode::serialize(&uninterrupted).unwrap()
+        );
+    }
+
+    #[test]
+    fn nan_is_preserved_and_recovers_after_expiry_or_replacement() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        let mut max = Maximum::new(Duration::from_secs(2 * 86_400)).unwrap();
+
+        assert_eq!(max.next((start, 10.0)), 10.0);
+        assert!(max
+            .next((start + chrono::Duration::days(1), f64::NAN))
+            .is_nan());
+        // Day 2 still has day 1's NaN inside the 2-day window.
+        assert!(max.next((start + chrono::Duration::days(2), 20.0)).is_nan());
+        // Day 3 expires day 1's NaN (<= cutoff), leaving [20.0, 15.0] -> 20.0.
+        assert_eq!(max.next((start + chrono::Duration::days(3), 15.0)), 20.0);
+
+        // Same-bucket replacement of NaN recovers immediately.
+        assert!(max
+            .next((start + chrono::Duration::days(4), f64::NAN))
+            .is_nan());
+        assert_eq!(
+            max.next((
+                start + chrono::Duration::days(4) + chrono::Duration::hours(1),
+                12.0
+            )),
+            15.0
+        );
+
+        // Infinities work monotonically and recover when expired.
+        assert_eq!(
+            max.next((start + chrono::Duration::days(5), f64::INFINITY)),
+            f64::INFINITY
+        );
+        assert_eq!(
+            max.next((start + chrono::Duration::days(6), 7.0)),
+            f64::INFINITY
+        );
+        assert_eq!(max.next((start + chrono::Duration::days(7), 3.0)), 7.0);
+    }
+
+    #[test]
+    fn monotonic_matches_scan_with_nan_and_inf_injections() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut max = Maximum::new(Duration::from_secs(5)).unwrap();
+        let mut t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        for _ in 0..800 {
+            let step = (lcg(&mut state) % 4) as i64;
+            t += chrono::Duration::seconds(step);
+            let roll = lcg(&mut state) % 20;
+            let v = match roll {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                _ => (lcg(&mut state) % 200) as f64 - 100.0,
+            };
+            let _ = max.next((t, v)); // internal debug_assert verifies against find_max_value()
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_round_trip_with_active_nan_recovers_cleanly() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        let mut max = Maximum::new(Duration::from_secs(2 * 86_400)).unwrap();
+        max.next((start, 10.0));
+        assert!(max
+            .next((start + chrono::Duration::days(1), f64::NAN))
+            .is_nan());
+
+        let bytes = bincode::serialize(&max).unwrap();
+        let mut restored: Maximum = bincode::deserialize(&bytes).unwrap();
+        assert!(restored
+            .next((start + chrono::Duration::days(2), 25.0))
+            .is_nan());
+        assert_eq!(
+            restored.next((start + chrono::Duration::days(3), 12.0)),
+            25.0
         );
     }
 }
