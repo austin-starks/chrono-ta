@@ -127,8 +127,8 @@ mod tests {
         let v = vec![100.0, 110.0, 121.0, 133.1];
         let out = rate_of_change(&v, 1);
         assert_eq!(out[0], 0.0);
-        for i in 1..v.len() {
-            assert!((out[i] - 10.0).abs() < 1e-9, "out[{}] = {}", i, out[i]);
+        for (i, &val) in out.iter().enumerate().skip(1) {
+            assert!((val - 10.0).abs() < 1e-9, "out[{}] = {}", i, val);
         }
     }
 

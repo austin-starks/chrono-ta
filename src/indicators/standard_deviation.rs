@@ -9,30 +9,39 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
-
 #[doc(alias = "SD")]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct StandardDeviation {
     duration: Duration,
     window: VecDeque<(DateTime<Utc>, f64)>,
-    sum: f64,
-    sum_sq: f64,
     detector: AdaptiveTimeDetector,
     /// Cached `chrono::Duration` form of `duration` (computed once on first use)
     /// so `next()` skips a `from_std` conversion every call. Not serialized;
     /// lazily recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
     cached_window: Option<i64>,
+    /// Running mean maintained with Welford updates and periodic drift-guarded
+    /// two-pass recomputation from `window`. Transient; rebuilt after deserialize.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    mean: f64,
+    /// Running sum of squared deviations from `mean` (`M2 = sum((x - mean)^2)`).
+    /// Transient; rebuilt after deserialize.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    m2: f64,
+    /// Number of eviction/replacement mutations since the last exact recompute.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
+    /// False after deserialization until `mean` and `m2` have been rebuilt from `window`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    stats_synced: bool,
 }
 
 impl StandardDeviation {
     pub fn get_window(&self) -> VecDeque<(DateTime<Utc>, f64)> {
         self.window.clone()
     }
+
     pub fn new(duration: Duration) -> Result<Self> {
         // std::time::Duration can't be negative, so just check if it's zero
         if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
@@ -41,78 +50,117 @@ impl StandardDeviation {
         Ok(Self {
             duration,
             window: VecDeque::new(),
-            sum: 0.0,
-            sum_sq: 0.0,
             detector: AdaptiveTimeDetector::new(duration),
             cached_window: None,
+            mean: 0.0,
+            m2: 0.0,
+            ops_since_recompute: 0,
+            stats_synced: true,
         })
     }
 
-    // Helper method to remove old data points
-    fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
-        // Convert std::time::Duration to chrono::Duration for the subtraction
-        let dur_nanos = *self
-            .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos
-        }) {
-            if let Some((_, old_value)) = self.window.pop_front() {
-                self.sum -= old_value;
-                self.sum_sq -= old_value * old_value;
-            }
+    /// Current arithmetic mean of the observations in the window (`0.0` if empty).
+    pub(crate) fn mean(&self) -> f64 {
+        if self.window.is_empty() {
+            return 0.0;
+        }
+        if self.stats_synced {
+            self.mean
+        } else {
+            let anchor = self.window[0].1;
+            let shifted_sum: f64 = self.window.iter().map(|&(_, v)| v - anchor).sum();
+            anchor + shifted_sum / self.window.len() as f64
         }
     }
 
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
+    /// Recomputes `mean` and `m2` directly from `self.window` using a shifted
+    /// two-pass formula. Shifting by `window[0]` gives exact `0.0` on constant
+    /// series (such as repeated `0.1` or `100.10`) and avoids catastrophic
+    /// cancellation when values share a large offset.
+    fn recompute_stats(&mut self) {
+        let n = self.window.len();
+        if n == 0 {
+            self.mean = 0.0;
+            self.m2 = 0.0;
+        } else {
+            let n_f = n as f64;
+            let anchor = self.window[0].1;
+            let shifted_sum: f64 = self.window.iter().map(|&(_, v)| v - anchor).sum();
+            let mean = anchor + shifted_sum / n_f;
+            let m2: f64 = self
+                .window
+                .iter()
+                .map(|&(_, v)| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum();
+            self.mean = mean;
+            self.m2 = m2.max(0.0);
         }
+        self.ops_since_recompute = 0;
+        self.stats_synced = true;
+    }
 
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
+    fn welford_add(&mut self, value: f64) {
+        let n = self.window.len();
+        if n == 1 {
+            self.mean = value;
+            self.m2 = 0.0;
+        } else {
+            let delta = value - self.mean;
+            self.mean += delta / n as f64;
+            let delta2 = value - self.mean;
+            self.m2 += delta * delta2;
         }
+    }
 
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-        let mut new_sum = 0.0;
-        let mut new_sum_sq = 0.0;
-
-        // Keep oldest entries
-        for i in 0..middle_start.min(len) {
-            let (ts, val) = self.window[i];
-            new_sum += val;
-            new_sum_sq += val * val;
-            new_window.push_back((ts, val));
+    /// Updates `(mean, m2)` after `old_value` has been popped from `self.window`.
+    /// Returns `true` if cancellation or non-finite state requires an exact recompute.
+    fn welford_remove(&mut self, old_value: f64) -> bool {
+        let n = self.window.len();
+        if n == 0 {
+            self.mean = 0.0;
+            self.m2 = 0.0;
+            self.ops_since_recompute = 0;
+            false
+        } else if n == 1 {
+            self.mean = self.window[0].1;
+            self.m2 = 0.0;
+            self.ops_since_recompute = 0;
+            false
+        } else {
+            let old_m2 = self.m2;
+            let delta = old_value - self.mean;
+            self.mean -= delta / n as f64;
+            let delta2 = old_value - self.mean;
+            self.m2 -= delta * delta2;
+            self.ops_since_recompute += 1;
+            self.m2 < 0.0 || !self.m2.is_finite() || (old_m2 > 0.0 && self.m2 < 0.25 * old_m2)
         }
+    }
 
-        // Thin middle - keep every other entry
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                let (ts, val) = self.window[i];
-                new_sum += val;
-                new_sum_sq += val * val;
-                new_window.push_back((ts, val));
+    // Helper method to remove old data points
+    fn remove_old_data(&mut self, current_time: DateTime<Utc>) -> bool {
+        // Convert std::time::Duration to chrono::Duration for the subtraction
+        let dur_nanos = *self
+            .cached_window
+            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+        let cutoff_nanos = current_time
+            .timestamp_nanos_opt()
+            .unwrap_or(i64::MIN)
+            .saturating_sub(dur_nanos);
+        let mut need_recompute = false;
+        while self
+            .window
+            .front()
+            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos)
+        {
+            if let Some((_, old_value)) = self.window.pop_front() {
+                need_recompute |= self.welford_remove(old_value);
             }
-            keep = !keep;
         }
-
-        // Keep newest entries
-        for i in middle_end..len {
-            let (ts, val) = self.window[i];
-            new_sum += val;
-            new_sum_sq += val * val;
-            new_window.push_back((ts, val));
-        }
-
-        self.window = new_window;
-        self.sum = new_sum;
-        self.sum_sq = new_sum_sq;
+        need_recompute
     }
 }
 
@@ -121,36 +169,43 @@ impl Next<f64> for StandardDeviation {
     fn next(&mut self, input: (DateTime<Utc>, f64)) -> Self::Output {
         let (timestamp, value) = input;
 
+        if !self.stats_synced {
+            self.recompute_stats();
+        }
+
         // Check if we should replace the last value (same time bucket)
         let should_replace = self.detector.should_replace(timestamp);
 
         // ALWAYS remove old data first, regardless of replace/add
-        self.remove_old_data(timestamp);
+        let mut need_recompute = self.remove_old_data(timestamp);
 
         if should_replace && !self.window.is_empty() {
             // Replace the last value in the same time bucket
             if let Some((_, old_value)) = self.window.pop_back() {
-                self.sum -= old_value;
-                self.sum_sq -= old_value * old_value;
+                need_recompute |= self.welford_remove(old_value);
             }
         }
 
         // Add new value to the window
         self.window.push_back((timestamp, value));
-        self.sum += value;
-        self.sum_sq += value * value;
+        self.welford_add(value);
 
-        // Thin window if it exceeds max size (sparse sampling for memory efficiency)
-        self.thin_window();
+        // Recompute from the exact window on cancellation/drift or every
+        // `max(window.len(), 64)` removal/replacement ops (amortized O(1)).
+        if need_recompute
+            || self.m2 < 0.0
+            || !self.m2.is_finite()
+            || self.ops_since_recompute >= self.window.len().max(64)
+        {
+            self.recompute_stats();
+        }
 
         // Calculate the population standard deviation
-        let n = self.window.len() as f64;
-        if n == 0.0 {
+        let n = self.window.len();
+        if n <= 1 {
             0.0
         } else {
-            let mean = self.sum / n;
-            let variance = (self.sum_sq - (self.sum * mean)) / n;
-            variance.sqrt()
+            (self.m2 / n as f64).max(0.0).sqrt()
         }
     }
 }
@@ -160,8 +215,10 @@ impl NextBatch<f64> for StandardDeviation {}
 impl Reset for StandardDeviation {
     fn reset(&mut self) {
         self.window.clear();
-        self.sum = 0.0;
-        self.sum_sq = 0.0;
+        self.mean = 0.0;
+        self.m2 = 0.0;
+        self.ops_since_recompute = 0;
+        self.stats_synced = true;
         self.detector.reset();
     }
 }
@@ -244,5 +301,76 @@ mod tests {
     fn test_display() {
         let indicator = StandardDeviation::new(Duration::from_secs(7)).unwrap();
         assert_eq!(format!("{}", indicator), "SD(7s)");
+    }
+
+    #[test]
+    fn test_flat_series_never_nan() {
+        // 5 consecutive 1-minute observations of 100.10 previously produced NaN
+        // on the 5th observation due to floating-point cancellation in sum_sq - sum*mean.
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let mut sd_hour = StandardDeviation::new(Duration::from_secs(3600)).unwrap();
+        for i in 0..5 {
+            let v = sd_hour.next((base + chrono::Duration::minutes(i), 100.10));
+            assert_eq!(v, 0.0, "step {i}: expected 0.0, got {v}");
+        }
+
+        // 3 consecutive observations of 0.1 previously produced negative variance (-1.16e-18) -> NaN.
+        let mut sd_short = StandardDeviation::new(Duration::from_secs(3600)).unwrap();
+        for i in 0..3 {
+            let v = sd_short.next((base + chrono::Duration::minutes(i), 0.1));
+            assert_eq!(v, 0.0, "step {i}: expected 0.0, got {v}");
+        }
+    }
+
+    #[test]
+    fn test_outlier_eviction_recovers_exact_zero_on_flat_tail() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let mut sd = StandardDeviation::new(Duration::from_secs(5 * 60)).unwrap();
+        // Huge outlier enters, then 5 flat observations of 100.10 evict it.
+        sd.next((base, 1e8));
+        for i in 1..=6 {
+            let v = sd.next((base + chrono::Duration::minutes(i), 100.10));
+            assert!(v.is_finite(), "step {i}: got non-finite {v}");
+        }
+        // At minute 6, minute 0 (1e8) has expired; window contains only 100.10.
+        let v = sd.next((base + chrono::Duration::minutes(7), 100.10));
+        assert_eq!(v, 0.0);
+    }
+
+    #[test]
+    fn test_large_window_does_not_subsample() {
+        // 600 one-minute bars inside a 10-hour window must all be retained.
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        let mut sd = StandardDeviation::new(Duration::from_secs(10 * 3600)).unwrap();
+        let mut values = Vec::with_capacity(600);
+        let mut got = 0.0;
+        for i in 0..600i64 {
+            let v = if i == 200 { 1000.0 } else { 100.0 };
+            values.push(v);
+            got = sd.next((base + chrono::Duration::minutes(i), v));
+        }
+        assert_eq!(sd.get_window().len(), 600);
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let expected =
+            (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt();
+        assert!(
+            (got - expected).abs() < 1e-10,
+            "got {got}, expected {expected}"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_round_trip_continues_accurately() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let mut sd = StandardDeviation::new(Duration::from_secs(3600)).unwrap();
+        for (i, v) in [(0, 10.0), (1, 20.0), (2, 30.0)] {
+            sd.next((base + chrono::Duration::minutes(i), v));
+        }
+        let bytes = bincode::serialize(&sd).unwrap();
+        let mut restored: StandardDeviation = bincode::deserialize(&bytes).unwrap();
+        let expected = sd.next((base + chrono::Duration::minutes(3), 25.0));
+        let actual = restored.next((base + chrono::Duration::minutes(3), 25.0));
+        assert!((actual - expected).abs() < 1e-12);
     }
 }

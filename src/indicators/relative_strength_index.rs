@@ -193,7 +193,6 @@ impl fmt::Display for RelativeStrengthIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helper::*;
     use chrono::{TimeZone, Utc};
 
     test_indicator!(RelativeStrengthIndex);
@@ -209,7 +208,7 @@ mod tests {
     #[test]
     fn test_next() {
         let mut rsi = RelativeStrengthIndex::new(Duration::from_secs(3 * 86400)).unwrap(); // 3 days
-        let timestamp = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let timestamp = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         // First value: 10.0 (no previous value, so RSI = 50)
         assert_eq!(rsi.next((timestamp, 10.0)), 50.0);
@@ -242,7 +241,7 @@ mod tests {
     #[test]
     fn test_reset() {
         let mut rsi = RelativeStrengthIndex::new(Duration::from_secs(3 * 86400)).unwrap(); // 3 days
-        let timestamp = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let timestamp = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
         assert_eq!(rsi.next((timestamp, 10.0)), 50.0);
         assert_eq!(
             rsi.next((timestamp + chrono::Duration::days(1), 10.5))
@@ -257,6 +256,26 @@ mod tests {
                 .round(),
             100.0
         );
+    }
+
+    #[test]
+    fn test_first_bar_replacement_matches_final_bars_only() {
+        let duration = Duration::from_secs(9 * 86400);
+        let day1_open = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let day1_close = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        let day2_close = Utc.with_ymd_and_hms(2026, 1, 6, 21, 0, 0).unwrap();
+        let day3_close = Utc.with_ymd_and_hms(2026, 1, 7, 21, 0, 0).unwrap();
+
+        let mut revised = RelativeStrengthIndex::new(duration).unwrap();
+        assert_eq!(revised.next((day1_open, 100.0)), 50.0);
+        assert_eq!(revised.next((day1_close, 110.0)), 50.0);
+        let r2 = revised.next((day2_close, 120.0));
+        let r3 = revised.next((day3_close, 115.0));
+
+        let mut final_only = RelativeStrengthIndex::new(duration).unwrap();
+        assert_eq!(final_only.next((day1_close, 110.0)), 50.0);
+        assert_eq!(r2, final_only.next((day2_close, 120.0)));
+        assert_eq!(r3, final_only.next((day3_close, 115.0)));
     }
 
     #[test]

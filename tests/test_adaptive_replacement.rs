@@ -243,7 +243,7 @@ fn test_minute_bar_replacement() {
 
     // The exact results depend on how the detector interprets the pattern
     // But we should have at most 3 values in the window
-    assert!(result3 >= 100.0 && result3 <= 102.0);
+    assert!((100.0..=102.0).contains(&result3));
 }
 
 #[test]

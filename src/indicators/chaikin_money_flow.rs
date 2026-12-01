@@ -96,8 +96,7 @@ where
                 self.remove_bar(mfv, vol);
             }
         }
-        let (high, low, close, volume) =
-            (input.high(), input.low(), input.close(), input.volume());
+        let (high, low, close, volume) = (input.high(), input.low(), input.close(), input.volume());
         let clv = if high > low {
             ((close - low) - (high - close)) / (high - low)
         } else {
@@ -169,11 +168,9 @@ mod tests {
     #[test]
     fn persistent_buying_pressure_reads_positive() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut cmf = ChaikinMoneyFlow::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut cmf =
+            ChaikinMoneyFlow::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400))
+                .unwrap();
         let mut out = 0.0;
         for i in 0..3 {
             // Close at the high every bar → CLV = +1 → CMF = +1.

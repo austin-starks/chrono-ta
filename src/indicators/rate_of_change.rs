@@ -9,10 +9,6 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
-
 #[doc(alias = "ROC")]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
@@ -48,52 +44,18 @@ impl RateOfChange {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) < cutoff_nanos
-        }) {
+            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+        let cutoff_nanos = current_time
+            .timestamp_nanos_opt()
+            .unwrap_or(i64::MIN)
+            .saturating_sub(dur_nanos);
+        while self
+            .window
+            .front()
+            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) < cutoff_nanos)
+        {
             self.window.pop_front();
         }
-    }
-
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
-        }
-
-        // Keep oldest KEEP_OLDEST entries, thin middle, keep newest KEEP_RECENT entries
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
-        }
-
-        // Remove every other entry from the middle section
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-
-        // Keep oldest entries
-        for i in 0..middle_start.min(len) {
-            new_window.push_back(self.window[i]);
-        }
-
-        // Thin middle - keep every other entry
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                new_window.push_back(self.window[i]);
-            }
-            keep = !keep;
-        }
-
-        // Keep newest entries
-        for i in middle_end..len {
-            new_window.push_back(self.window[i]);
-        }
-
-        self.window = new_window;
     }
 }
 
@@ -114,9 +76,6 @@ impl Next<f64> for RateOfChange {
 
         // Add the new data point
         self.window.push_back((timestamp, value));
-
-        // Thin window if it exceeds max size (sparse sampling for memory efficiency)
-        self.thin_window();
 
         // Calculate the rate of change if we have at least two data points
         if self.window.len() > 1 {
@@ -164,7 +123,6 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     test_indicator!(RateOfChange);
-    const EPSILON: f64 = 1e-10;
 
     #[test]
     fn test_new() {
@@ -176,7 +134,7 @@ mod tests {
     #[test]
     fn test_next_f64() {
         let mut roc = RateOfChange::new(Duration::from_secs(3)).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         assert_eq!(round(roc.next((start_time, 10.0))), 0.0);
         assert_eq!(
@@ -204,7 +162,7 @@ mod tests {
     #[test]
     fn test_reset() {
         let mut roc = RateOfChange::new(Duration::from_secs(3)).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         roc.next((start_time, 12.3));
         roc.next((start_time + chrono::Duration::seconds(1), 15.0));
@@ -220,5 +178,26 @@ mod tests {
             round(roc.next((start_time + chrono::Duration::seconds(2), 10.57))),
             5.7
         );
+    }
+
+    #[test]
+    fn test_large_window_does_not_subsample() {
+        // 600-minute window: push 801 one-minute bars so bar 201 becomes the
+        // exact window front (previously dropped by middle thinning).
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        let mut roc = RateOfChange::new(Duration::from_secs(600 * 60)).unwrap();
+        let mut got = 0.0;
+        for i in 0..=801i64 {
+            let v = if i == 201 {
+                200.0
+            } else if i == 801 {
+                300.0
+            } else {
+                100.0
+            };
+            got = roc.next((base + chrono::Duration::minutes(i), v));
+        }
+        assert_eq!(roc.get_window().len(), 601);
+        assert!((got - 50.0).abs() < 1e-12, "expected 50%, got {got}");
     }
 }

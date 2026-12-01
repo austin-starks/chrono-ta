@@ -165,11 +165,9 @@ mod tests {
     #[test]
     fn tracks_highest_high_and_lowest_low() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut dc = DonchianChannel::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut dc =
+            DonchianChannel::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400))
+                .unwrap();
         dc.next((t, bar(10.0, 8.0)));
         dc.next((t + chrono::Duration::days(1), bar(12.0, 9.0)));
         let out = dc.next((t + chrono::Duration::days(2), bar(11.0, 7.0)));
@@ -231,7 +229,11 @@ mod tests {
                     .fold(f64::INFINITY, f64::min);
                 assert_eq!(got.upper, upper, "upper mismatch (day={day})");
                 assert_eq!(got.lower, lower, "lower mismatch (day={day})");
-                assert_eq!(got.middle, (upper + lower) / 2.0, "middle mismatch (day={day})");
+                assert_eq!(
+                    got.middle,
+                    (upper + lower) / 2.0,
+                    "middle mismatch (day={day})"
+                );
             }
         }
     }

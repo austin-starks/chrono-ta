@@ -51,8 +51,7 @@ where
         } else {
             self.current_contribution = 0.0;
         }
-        let (high, low, close, volume) =
-            (input.high(), input.low(), input.close(), input.volume());
+        let (high, low, close, volume) = (input.high(), input.low(), input.close(), input.volume());
         let clv = if high > low {
             ((close - low) - (high - close)) / (high - low)
         } else {

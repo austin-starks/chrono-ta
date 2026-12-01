@@ -10,10 +10,6 @@ use crate::errors::{Result, TaError};
 use crate::indicators::AdaptiveTimeDetector;
 use crate::{Next, NextBatch, Reset};
 
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
-
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct MeanAbsoluteDeviation {
@@ -50,57 +46,23 @@ impl MeanAbsoluteDeviation {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos
-        }) {
+            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+        let cutoff_nanos = current_time
+            .timestamp_nanos_opt()
+            .unwrap_or(i64::MIN)
+            .saturating_sub(dur_nanos);
+        while self
+            .window
+            .front()
+            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos)
+        {
             if let Some((_, value)) = self.window.pop_front() {
                 self.sum -= value;
             }
         }
-    }
-
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
+        if self.window.is_empty() {
+            self.sum = 0.0;
         }
-
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
-        }
-
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-        let mut new_sum = 0.0;
-
-        for i in 0..middle_start.min(len) {
-            let (ts, val) = self.window[i];
-            new_sum += val;
-            new_window.push_back((ts, val));
-        }
-
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                let (ts, val) = self.window[i];
-                new_sum += val;
-                new_window.push_back((ts, val));
-            }
-            keep = !keep;
-        }
-
-        for i in middle_end..len {
-            let (ts, val) = self.window[i];
-            new_sum += val;
-            new_window.push_back((ts, val));
-        }
-
-        self.window = new_window;
-        self.sum = new_sum;
     }
 }
 
@@ -119,13 +81,13 @@ impl Next<f64> for MeanAbsoluteDeviation {
             if let Some((_, old_value)) = self.window.pop_back() {
                 self.sum -= old_value;
             }
+            if self.window.is_empty() {
+                self.sum = 0.0;
+            }
         }
 
         self.window.push_back((timestamp, value));
         self.sum += value;
-
-        // Thin window if it exceeds max size (sparse sampling for memory efficiency)
-        self.thin_window();
 
         let mean = self.sum / self.window.len() as f64;
 
@@ -174,7 +136,7 @@ mod tests {
 
     // Helper function to create a Utc DateTime from a timestamp
     fn to_utc_datetime(timestamp: i64) -> DateTime<Utc> {
-        Utc.timestamp(timestamp, 0)
+        Utc.timestamp_opt(timestamp, 0).unwrap()
     }
 
     #[test]
@@ -229,5 +191,25 @@ mod tests {
     fn test_display() {
         let indicator = MeanAbsoluteDeviation::new(Duration::from_secs(10)).unwrap();
         assert_eq!(format!("{}", indicator), "MAD(10s)");
+    }
+
+    #[test]
+    fn test_large_window_does_not_subsample() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        let mut mad = MeanAbsoluteDeviation::new(Duration::from_secs(10 * 3600)).unwrap();
+        let mut values = Vec::with_capacity(600);
+        let mut got = 0.0;
+        for i in 0..600i64 {
+            let v = if i == 200 { 700.0 } else { 100.0 };
+            values.push(v);
+            got = mad.next((base + chrono::Duration::minutes(i), v));
+        }
+        assert_eq!(mad.get_window().len(), 600);
+        let mean = values.iter().sum::<f64>() / 600.0;
+        let expected = values.iter().map(|v| (v - mean).abs()).sum::<f64>() / 600.0;
+        assert!(
+            (got - expected).abs() < 1e-10,
+            "got {got}, expected {expected}"
+        );
     }
 }

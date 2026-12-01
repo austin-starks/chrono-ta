@@ -239,7 +239,7 @@ mod tests {
             DetectedFrequency::Intraday(d) if d.as_secs() == 60
         ));
 
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // First data point
         assert!(!detector.should_replace(base));
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn test_reset() {
         let mut detector = AdaptiveTimeDetector::new(Duration::from_secs(86400));
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // Use detector
         detector.should_replace(base);
@@ -311,7 +311,7 @@ mod tests {
             last_timestamp: None,
         };
 
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // First call goes through the fallback path
         assert!(!detector.should_replace(base));

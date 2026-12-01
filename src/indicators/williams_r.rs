@@ -157,11 +157,8 @@ mod tests {
     #[test]
     fn close_at_high_reads_zero() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut w = WilliamsR::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut w =
+            WilliamsR::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400)).unwrap();
         let mut out = 0.0;
         for (i, c) in [8.0, 9.0, 10.0].iter().enumerate() {
             out = w.next((

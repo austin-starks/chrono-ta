@@ -210,12 +210,10 @@ mod tests {
     fn feed(stoch: &mut Stochastic, t: DateTime<Utc>, closes: &[f64]) -> StochasticOutput {
         let mut out = None;
         for (i, c) in closes.iter().enumerate() {
-            out = Some(
-                stoch.next((
-                    t + chrono::Duration::days(i as i64),
-                    bar(c + 1.0, c - 1.0, *c),
-                )),
-            );
+            out = Some(stoch.next((
+                t + chrono::Duration::days(i as i64),
+                bar(c + 1.0, c - 1.0, *c),
+            )));
         }
         out.unwrap()
     }
@@ -232,7 +230,11 @@ mod tests {
         .unwrap();
         let out = feed(&mut stoch, t, &[10.0, 11.0, 12.0, 13.0, 14.0]);
         // Final bar: HH = 15, LL = 9, close 14 → 100 × 5/6 ≈ 83.3.
-        assert!((out.k - 83.333_333_333_333_33).abs() < 1e-9, "k = {}", out.k);
+        assert!(
+            (out.k - 83.333_333_333_333_33).abs() < 1e-9,
+            "k = {}",
+            out.k
+        );
         assert!((out.k - out.d).abs() < 1e-9);
     }
 
@@ -259,20 +261,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_params() {
-        assert!(Stochastic::new(
-            Duration::ZERO,
-            Duration::from_secs(60),
-            3,
-            3
-        )
-        .is_err());
-        assert!(Stochastic::new(
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            0,
-            3
-        )
-        .is_err());
+        assert!(Stochastic::new(Duration::ZERO, Duration::from_secs(60), 3, 3).is_err());
+        assert!(Stochastic::new(Duration::from_secs(60), Duration::from_secs(60), 0, 3).is_err());
     }
 
     /// Incremental extrema + bounded smoothing match the definitional rescan

@@ -70,11 +70,16 @@ impl MaxDrawup {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) < cutoff_nanos
-        }) {
+            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+        let cutoff_nanos = current_time
+            .timestamp_nanos_opt()
+            .unwrap_or(i64::MIN)
+            .saturating_sub(dur_nanos);
+        while self
+            .window
+            .front()
+            .is_some_and(|(time, _)| time.timestamp_nanos_opt().unwrap_or(i64::MIN) < cutoff_nanos)
+        {
             if self.window.len() > 1 {
                 self.swag.pop_front();
             }
@@ -156,7 +161,7 @@ mod tests {
     fn test_next() {
         let duration = Duration::from_secs(2);
         let mut max = MaxDrawup::new(duration).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         // Use chrono::Duration for date arithmetic
         assert_eq!(max.next((start_time, 4.0)), 0.0);
@@ -194,7 +199,7 @@ mod tests {
     fn test_reset() {
         let duration = Duration::from_secs(100);
         let mut max_drawup = MaxDrawup::new(duration).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         assert_eq!(max_drawup.next((start_time, 4.0)), 0.0);
 
@@ -252,7 +257,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let start_time = Utc.ymd(2021, 6, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2021, 6, 1, 0, 0, 0).unwrap();
 
         for _ in 0..300 {
             let duration = Duration::from_secs(1 + rng() % 30);

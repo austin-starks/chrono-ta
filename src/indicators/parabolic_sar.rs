@@ -42,14 +42,7 @@ pub struct ParabolicSar {
 }
 
 /// Sealed-bucket state restored when a live-bar revision re-evaluates.
-type SarSnapshot = (
-    bool,
-    Option<f64>,
-    f64,
-    Option<f64>,
-    Vec<f64>,
-    Vec<f64>,
-);
+type SarSnapshot = (bool, Option<f64>, f64, Option<f64>, Vec<f64>, Vec<f64>);
 
 impl ParabolicSar {
     pub fn new(bucket_width: Duration, step: f64, maximum: f64) -> Result<Self> {
@@ -83,7 +76,7 @@ where
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let update = self.buckets.update(timestamp);
-        if update == BucketUpdate::Append {
+        if matches!(update, BucketUpdate::First | BucketUpdate::Append) {
             if let Some((live_high, live_low)) = self.live.take() {
                 self.highs.push_back(live_high);
                 self.lows.push_back(live_low);
@@ -102,8 +95,7 @@ where
                 self.highs.iter().copied().collect(),
                 self.lows.iter().copied().collect(),
             ));
-        } else if let Some((long, extreme, acceleration, sar, highs, lows)) =
-            self.snapshot.clone()
+        } else if let Some((long, extreme, acceleration, sar, highs, lows)) = self.snapshot.clone()
         {
             self.long = long;
             self.extreme = extreme;
@@ -237,5 +229,22 @@ mod tests {
         }
         sar.next((t + chrono::Duration::days(4), bar(9.0, 3.0, 4.0)));
         assert!(!sar.long);
+    }
+
+    #[test]
+    fn first_bar_revision_matches_final_bar_only() {
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut revised = ParabolicSar::default();
+        revised.next((t, bar(12.0, 9.0, 11.0)));
+        let r1 = revised.next((t + chrono::Duration::hours(2), bar(14.0, 10.0, 13.0)));
+        let r2 = revised.next((t + chrono::Duration::days(1), bar(15.0, 12.0, 14.0)));
+
+        let mut final_only = ParabolicSar::default();
+        let f1 = final_only.next((t + chrono::Duration::hours(2), bar(14.0, 10.0, 13.0)));
+        let f2 = final_only.next((t + chrono::Duration::days(1), bar(15.0, 12.0, 14.0)));
+
+        assert_eq!(r1, f1);
+        assert_eq!(r2, f2);
+        assert_eq!(revised.long, final_only.long);
     }
 }

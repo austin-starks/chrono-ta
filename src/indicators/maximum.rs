@@ -9,10 +9,6 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
-
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct Maximum {
@@ -73,9 +69,8 @@ impl Maximum {
     }
 
     /// Rebuild `mono` from the *sealed* points — every point except the current
-    /// (newest) one, i.e. `window[..len-1]` — in O(n). Called after a thin
-    /// (which drops arbitrary interior points) and defensively after a
-    /// deserialize, where `mono` deserializes empty while `window` is populated.
+    /// (newest) one, i.e. `window[..len-1]` — in O(n). Called defensively after
+    /// a deserialize, where `mono` deserializes empty while `window` is populated.
     fn rebuild_transients(&mut self) {
         self.window_nanos.clear();
         self.mono.clear();
@@ -86,7 +81,7 @@ impl Maximum {
             if index >= sealed_len {
                 continue;
             }
-            while self.mono.back().map_or(false, |&(_, bv)| bv <= value) {
+            while self.mono.back().is_some_and(|&(_, bv)| bv <= value) {
                 self.mono.pop_back();
             }
             self.mono.push_back((timestamp_nanos, value));
@@ -96,8 +91,8 @@ impl Maximum {
     fn remove_old_data(&mut self, current_nanos: i64) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_nanos - dur_nanos;
+            .get_or_insert_with(|| i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX));
+        let cutoff_nanos = current_nanos.saturating_sub(dur_nanos);
         while self
             .window_nanos
             .front()
@@ -115,40 +110,6 @@ impl Maximum {
         {
             self.mono.pop_front();
         }
-    }
-
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
-        }
-
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
-        }
-
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-
-        for i in 0..middle_start.min(len) {
-            new_window.push_back(self.window[i]);
-        }
-
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                new_window.push_back(self.window[i]);
-            }
-            keep = !keep;
-        }
-
-        for i in middle_end..len {
-            new_window.push_back(self.window[i]);
-        }
-
-        self.window = new_window;
     }
 }
 
@@ -197,11 +158,7 @@ impl Next<f64> for Maximum {
             // into the monotonic deque now, dropping dominated tail candidates
             // (any tail value <= it can never again be the max while it is
             // in-window, since it is newer).
-            while self
-                .mono
-                .back()
-                .map_or(false, |&(_, bv)| bv <= sealed_value)
-            {
+            while self.mono.back().is_some_and(|&(_, bv)| bv <= sealed_value) {
                 self.mono.pop_back();
             }
             self.mono.push_back((sealed_nanos, sealed_value));
@@ -211,14 +168,6 @@ impl Next<f64> for Maximum {
         // `mono` until a later new-bucket tick seals it.
         self.window.push_back((timestamp, value));
         self.window_nanos.push_back(timestamp_nanos);
-
-        // Thin window if it exceeds max size (sparse sampling for memory
-        // efficiency). Thinning drops interior points, so rebuild mono to match.
-        let len_before = self.window.len();
-        self.thin_window();
-        if self.window.len() != len_before {
-            self.rebuild_transients();
-        }
 
         // O(1) max = max(best sealed candidate, current point). In debug builds,
         // cross-check against the authoritative scan so any desync fails loudly
@@ -272,7 +221,7 @@ mod tests {
     fn test_next() {
         let duration = Duration::from_secs(2);
         let mut max = Maximum::new(duration).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         // Use chrono::Duration for date arithmetic
         assert_eq!(max.next((start_time, 4.0)), 4.0);
@@ -314,7 +263,7 @@ mod tests {
     fn test_reset() {
         let duration = Duration::from_secs(100);
         let mut max = Maximum::new(duration).unwrap();
-        let start_time = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+        let start_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
 
         assert_eq!(max.next((start_time, 4.0)), 4.0);
         assert_eq!(
@@ -356,7 +305,7 @@ mod tests {
     /// `next()` already `debug_assert`s `mono.front() == find_max_value()` on
     /// each step, so feeding varied/adversarial sequences here makes that scan
     /// oracle validate the fast path across eviction, same-bucket replacement,
-    /// thinning (>500 points), equal values, and monotonic up/down runs.
+    /// large windows (>500 points), equal values, and monotonic up/down runs.
     #[test]
     fn monotonic_matches_scan_over_random_sequences() {
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -364,38 +313,49 @@ mod tests {
         // thus same-bucket replacement differ across these durations.
         for &secs in &[2u64, 3600, 86_400, 7 * 86_400] {
             let mut max = Maximum::new(Duration::from_secs(secs)).unwrap();
-            let mut t = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+            let mut t = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
             for _ in 0..1500 {
                 // Step 0..=2*window: 0 forces same-timestamp replaces, large
                 // steps force eviction; everything between exercises the mix.
                 let step = (lcg(&mut state) % (secs * 2 + 1)) as i64;
-                t = t + chrono::Duration::seconds(step);
+                t += chrono::Duration::seconds(step);
                 let v = (lcg(&mut state) % 20_000) as f64 / 100.0 - 100.0; // [-100,100)
                 let _ = max.next((t, v)); // internal debug_assert is the oracle
             }
         }
     }
 
-    /// Force >500 in-window points (huge window, no eviction) so `thin_window`
-    /// fires repeatedly and `mono` is rebuilt from the thinned window. The
-    /// internal debug_assert validates `mono.front() == find_max_value()` over
-    /// the (thinned) window on every step — i.e. the O(1) path stays identical
-    /// to the scan the original used, INCLUDING thinning's approximation, which
-    /// we deliberately preserve. So we bound rather than assert exactness: the
-    /// thinned max can never exceed the true running max, and stays finite.
+    /// Windows with >500 observations must retain every in-window point without
+    /// silently subsampling or dropping interior peaks.
     #[test]
-    fn monotonic_matches_scan_across_thinning() {
+    fn large_window_preserves_exact_maximum_without_subsampling() {
+        // 3-year daily window (~1095 calendar days) with 756 daily bars and a
+        // single peak at bar 200 (previously in the thinned middle region).
+        let mut daily_max = Maximum::new(Duration::from_secs(3 * 365 * 86_400)).unwrap();
+        let start = Utc.with_ymd_and_hms(2022, 1, 1, 21, 0, 0).unwrap();
+        let mut got = 0.0;
+        for i in 0..756i64 {
+            let v = if i == 200 {
+                999.0
+            } else {
+                100.0 + (i % 10) as f64
+            };
+            got = daily_max.next((start + chrono::Duration::days(i), v));
+        }
+        assert_eq!(daily_max.get_window().len(), 756);
+        assert_eq!(got, 999.0);
+
+        // Exact tracking over 900 scattered in-window points (also verifies
+        // the O(1) monotonic deque against the debug_assert scan oracle).
         let mut max = Maximum::new(Duration::from_secs(1_000_000 * 86_400)).unwrap();
-        let start = Utc.ymd(2000, 1, 1).and_hms(0, 0, 0);
         let mut true_running_max = f64::NEG_INFINITY;
         for i in 0..900i64 {
-            // Scattered values so the max can land on interior points thinning drops.
             let v = ((i.wrapping_mul(2_654_435_761)) % 1000) as f64;
             true_running_max = true_running_max.max(v);
-            let got = max.next((start + chrono::Duration::seconds(i), v));
-            assert!(got.is_finite());
-            assert!(got <= true_running_max, "thinned max exceeded true max");
+            let got = max.next((start + chrono::Duration::days(i), v));
+            assert_eq!(got, true_running_max);
         }
+        assert_eq!(max.get_window().len(), 900);
     }
 
     #[cfg(feature = "serde")]
