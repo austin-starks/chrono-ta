@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.4
+
+- Fixed serialization of active fixed-width indicator buckets to BSON. Two signed 64-bit words retain the full timestamp range and the 3.0.3 default bincode representation.
+
 ## 3.0.3
 
 - Preserve finite peak-to-trough declines after an infinite observation. Keep variance and rolling standard deviation centered throughout both passes and sliding updates for closely spaced prices with large offsets.
