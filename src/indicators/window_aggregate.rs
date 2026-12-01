@@ -88,7 +88,8 @@ impl<A: WindowAggregate> MonoidWindow<A> {
 #[derive(Debug, Clone)]
 pub struct DrawdownAgg {
     min: f64,
-    max: f64,
+    highest_peak: f64,
+    lowest_peak: f64,
     ratio: f64,
 }
 
@@ -97,13 +98,23 @@ impl WindowAggregate for DrawdownAgg {
         if value.is_nan() {
             Self {
                 min: f64::NAN,
-                max: f64::NAN,
+                highest_peak: f64::NAN,
+                lowest_peak: f64::NAN,
                 ratio: f64::NAN,
             }
         } else {
             Self {
                 min: value,
-                max: value,
+                highest_peak: if value.is_finite() {
+                    value.max(0.0)
+                } else {
+                    0.0
+                },
+                lowest_peak: if value.is_finite() && value > 0.0 {
+                    value
+                } else {
+                    f64::INFINITY
+                },
                 ratio: 0.0,
             }
         }
@@ -113,18 +124,26 @@ impl WindowAggregate for DrawdownAgg {
         if self.ratio.is_nan() || other.ratio.is_nan() {
             return Self {
                 min: f64::NAN,
-                max: f64::NAN,
+                highest_peak: f64::NAN,
+                lowest_peak: f64::NAN,
                 ratio: f64::NAN,
             };
         }
-        let cross = if self.max.is_finite() && self.max > 0.0 {
-            ((self.max - other.min) / self.max).max(0.0)
+        // For a negative trough, the smallest eligible denominator gives the largest decline.
+        let peak = if other.min < 0.0 {
+            self.lowest_peak
+        } else {
+            self.highest_peak
+        };
+        let cross = if peak.is_finite() && peak > 0.0 {
+            ((peak - other.min) / peak).max(0.0)
         } else {
             0.0
         };
         Self {
             min: self.min.min(other.min),
-            max: self.max.max(other.max),
+            highest_peak: self.highest_peak.max(other.highest_peak),
+            lowest_peak: self.lowest_peak.min(other.lowest_peak),
             ratio: self.ratio.max(other.ratio).max(cross),
         }
     }
@@ -272,6 +291,19 @@ impl WindowAggregate for DrawupAgg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawdown_is_independent_of_window_grouping() {
+        for (a, b, c, expected) in [(f64::INFINITY, 100.0, 50.0, 0.5), (1.0, 2.0, -1.0, 2.0)] {
+            let (a, b, c) = (
+                DrawdownAgg::leaf(a),
+                DrawdownAgg::leaf(b),
+                DrawdownAgg::leaf(c),
+            );
+            assert_eq!(a.combine(&b).combine(&c).ratio(), expected);
+            assert_eq!(a.combine(&b.combine(&c)).ratio(), expected);
+        }
+    }
 
     #[test]
     fn drawdown_agg_guards_infinite_peak() {

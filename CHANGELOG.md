@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.0.3
+
+- Preserve finite peak-to-trough declines after an infinite observation. Keep variance and rolling standard deviation centered throughout both passes and sliding updates for closely spaced prices with large offsets.
 
 - Fixed backward-in-time `NaN`/`±Inf` leakage in `simd::ema::ema_continuation_into` by falling back to the exact scalar recurrence on any 4-wide chunk touching non-finite values.
 - Fixed `NaN` handling in `Maximum` and `Minimum` monotonic deques so `NaN` propagates while inside the active window (matching `StandardDeviation`) and exact finite extrema recover once all `NaN`s expire, without debug panics or stale release results.

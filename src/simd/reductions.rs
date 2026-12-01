@@ -55,8 +55,7 @@ pub fn mean(values: &[f64]) -> f64 {
     sum(values) / values.len() as f64
 }
 
-/// SIMD-accelerated shifted two-pass `(mean, M2)` over a non-empty slice,
-/// where `M2 = sum((x - mean)^2)`.
+/// Returns the mean relative to `values[0]` and the sum of squared deviations.
 ///
 /// Shifting by `values[0]` gives exact `0.0` on constant series (such as
 /// repeated `0.1` or `100.10`) and avoids catastrophic cancellation when
@@ -86,7 +85,7 @@ pub(crate) fn shifted_mean_and_m2(values: &[f64]) -> (f64, f64) {
         shifted_sum += x - anchor;
     }
 
-    let mean = anchor + shifted_sum / n_f;
+    let mean = shifted_sum / n_f;
     if !mean.is_finite() {
         return (f64::NAN, f64::NAN);
     }
@@ -94,13 +93,13 @@ pub(crate) fn shifted_mean_and_m2(values: &[f64]) -> (f64, f64) {
     let mean_vec = f64x4::splat(mean);
     let mut sq_acc = f64x4::ZERO;
     for &chunk in chunks {
-        let d = f64x4::new(chunk) - mean_vec;
+        let d = (f64x4::new(chunk) - anchor_vec) - mean_vec;
         sq_acc += d * d;
     }
     let q_lanes = sq_acc.to_array();
     let mut m2 = q_lanes[0] + q_lanes[1] + q_lanes[2] + q_lanes[3];
     for &x in remainder {
-        let d = x - mean;
+        let d = (x - anchor) - mean;
         m2 += d * d;
     }
 
@@ -261,6 +260,20 @@ mod tests {
         assert!(std_dev(&[10.0, f64::NAN]).is_nan());
         assert!(variance(&[f64::NAN, 10.0]).is_nan());
         assert!(variance(&[10.0, f64::INFINITY]).is_nan());
+    }
+
+    #[test]
+    fn variance_is_invariant_to_a_large_common_offset() {
+        assert_eq!(variance(&[1e16, 1e16 + 2.0]), 1.0);
+        let offsets = [0.0, 2.0, 4.0, 6.0, 0.0, 2.0, 4.0, 6.0];
+        let translated = offsets.map(|x| 1e16 + x);
+        assert_eq!(variance(&translated), variance(&offsets));
+        for width in 2..=4 {
+            assert_eq!(
+                crate::simd::rolling::rolling_std(&translated, width),
+                crate::simd::rolling::rolling_std(&offsets, width)
+            );
+        }
     }
 
     #[test]

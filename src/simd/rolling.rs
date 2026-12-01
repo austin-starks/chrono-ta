@@ -171,7 +171,8 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
         return;
     }
 
-    // Partial-window prefix using Welford updates (no cancellation on large offsets).
+    // Keep every Welford update in the same coordinates as the two-pass reduction.
+    let mut anchor = values[0];
     let mut mean = 0.0_f64;
     let mut m2 = 0.0_f64;
     let mut nonfinite_count = 0usize;
@@ -186,14 +187,15 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
         } else if nonfinite_count > 0 {
             out[i] = f64::NAN;
         } else if i == 0 {
-            mean = v;
+            mean = 0.0;
             m2 = 0.0;
             out[0] = 0.0;
         } else {
             let len = (i + 1) as f64;
-            let delta = v - mean;
+            let shifted = v - anchor;
+            let delta = shifted - mean;
             mean += delta / len;
-            let delta2 = v - mean;
+            let delta2 = shifted - mean;
             m2 += delta * delta2;
             out[i] = clamp_variance(m2 / len).sqrt();
         }
@@ -239,19 +241,21 @@ pub fn rolling_std_into(values: &[f64], window: usize, out: &mut [f64]) {
         }
 
         if !mean.is_finite() || !m2.is_finite() {
+            anchor = values[i + 1 - window];
             (mean, m2) = shifted_mean_and_m2(&values[i + 1 - window..=i]);
             ops_since_recompute = 0;
         } else {
             let old_mean = mean;
             let old_m2 = m2;
             mean = old_mean + (inc - dec) / w_f;
-            m2 = old_m2 + (inc - dec) * ((inc - mean) + (dec - old_mean));
+            m2 = old_m2 + (inc - dec) * (((inc - anchor) - mean) + ((dec - anchor) - old_mean));
             ops_since_recompute += 1;
             if m2 < 0.0
                 || !m2.is_finite()
                 || (old_m2 > 0.0 && m2 < 0.25 * old_m2)
                 || ops_since_recompute >= resync_interval
             {
+                anchor = values[i + 1 - window];
                 (mean, m2) = shifted_mean_and_m2(&values[i + 1 - window..=i]);
                 ops_since_recompute = 0;
             }
