@@ -10,6 +10,15 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Maximum trough-to-peak percentage rise over a closed elapsed-time window
+/// `[t - duration, t]`.
+///
+/// Defined for strictly positive price or equity series: non-positive troughs
+/// (`<= 0.0`) are guarded so they do not divide by zero (`+Inf`) or invert
+/// signs into bogus drawups. Unlike half-open `(t - duration, t]` rolling
+/// averages, `MaxDrawup` retains the boundary observation at `t - duration`
+/// (expiring timestamps strictly `< t - duration`) so a rise spanning the full
+/// `duration` is captured.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct MaxDrawup {
@@ -272,5 +281,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn guards_non_positive_troughs_and_recovers_from_nan() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+        // [0.0, 1.0] must not produce +Inf; subsequent positive trough [5.0, 10.0] -> 100%.
+        let mut mdu = MaxDrawup::new(Duration::from_secs(10)).unwrap();
+        assert_eq!(mdu.next((start, 0.0)), 0.0);
+        assert_eq!(mdu.next((start + chrono::Duration::seconds(1), 1.0)), 0.0);
+        assert_eq!(mdu.next((start + chrono::Duration::seconds(2), 5.0)), 400.0);
+
+        let mut after_zero = MaxDrawup::new(Duration::from_secs(10)).unwrap();
+        assert_eq!(after_zero.next((start, 0.0)), 0.0);
+        assert_eq!(
+            after_zero.next((start + chrono::Duration::seconds(1), 5.0)),
+            0.0
+        );
+        assert_eq!(
+            after_zero.next((start + chrono::Duration::seconds(2), 10.0)),
+            100.0
+        );
+
+        // Negative falling series [-2.0, -10.0] must not invert sign into +400% drawup.
+        let mut neg = MaxDrawup::new(Duration::from_secs(10)).unwrap();
+        assert_eq!(neg.next((start, -2.0)), 0.0);
+        assert_eq!(neg.next((start + chrono::Duration::seconds(1), -10.0)), 0.0);
+
+        // NaN propagates while in-window and recovers after expiry.
+        let mut with_nan = MaxDrawup::new(Duration::from_secs(2)).unwrap();
+        assert_eq!(with_nan.next((start, 10.0)), 0.0);
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(1), f64::NAN))
+            .is_nan());
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(2), 20.0))
+            .is_nan());
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(3), 40.0))
+            .is_nan());
+        // At t=4 (cutoff=2, strict `<`), t=1 (NaN) expired leaving [20, 40, 30] -> 100%.
+        assert_eq!(
+            with_nan.next((start + chrono::Duration::seconds(4), 30.0)),
+            100.0
+        );
     }
 }

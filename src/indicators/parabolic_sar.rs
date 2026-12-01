@@ -9,6 +9,59 @@ use super::fixed_time_bucket::{BucketUpdate, FixedTimeBucket};
 use crate::errors::{Result, TaError};
 use crate::{Close, High, Low, Next, NextBatch, Reset};
 
+/// Fixed-capacity stack ring holding at most the last two sealed extremes
+/// (avoiding per-bar heap allocations).
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy, Default)]
+struct LastTwo {
+    values: [f64; 2],
+    len: u8,
+}
+
+impl LastTwo {
+    fn push(&mut self, value: f64) {
+        match self.len {
+            0 => {
+                self.values[0] = value;
+                self.len = 1;
+            }
+            1 => {
+                self.values[1] = value;
+                self.len = 2;
+            }
+            _ => {
+                self.values[0] = self.values[1];
+                self.values[1] = value;
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        &self.values[..usize::from(self.len).min(2)]
+    }
+
+    fn last(&self) -> Option<f64> {
+        self.as_slice().last().copied()
+    }
+
+    fn clear(&mut self) {
+        self.values = [0.0; 2];
+        self.len = 0;
+    }
+}
+
+/// Sealed-bucket state restored when a live-bar revision re-evaluates.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Debug, Clone, Copy)]
+struct SarSnapshot {
+    long: bool,
+    extreme: Option<f64>,
+    acceleration: f64,
+    sar: Option<f64>,
+    highs: LastTwo,
+    lows: LastTwo,
+}
+
 /// Parabolic SAR over timestamped OHLC bars.
 ///
 /// Standard Wilder formulation: in an uptrend SAR trails below as
@@ -16,7 +69,8 @@ use crate::{Close, High, Low, Next, NextBatch, Reset};
 /// high and the acceleration factor stepping up by `step` (capped at
 /// `maximum`) per new extreme; mirrored in a downtrend. The trend reverses
 /// when the price crosses the SAR, and the new SAR seeds at the prior
-/// extreme point. Starts long from the first bar.
+/// extreme point clamped against the current and prior bar's high/low.
+/// Starts long from the first bar.
 ///
 /// Path-dependent state (trend, extreme point, acceleration factor, SAR) is
 /// snapshotted on every new bucket. Revisions inside `bucket_width` restore
@@ -35,14 +89,11 @@ pub struct ParabolicSar {
     /// Highs/lows of the last two *sealed* buckets for Wilder's SAR clamp.
     /// The live bar seals into these on the next append; it never clamps
     /// itself. Restored with the snapshot on revision.
-    highs: std::collections::VecDeque<f64>,
-    lows: std::collections::VecDeque<f64>,
+    highs: LastTwo,
+    lows: LastTwo,
     live: Option<(f64, f64)>,
     snapshot: Option<SarSnapshot>,
 }
-
-/// Sealed-bucket state restored when a live-bar revision re-evaluates.
-type SarSnapshot = (bool, Option<f64>, f64, Option<f64>, Vec<f64>, Vec<f64>);
 
 impl ParabolicSar {
     pub fn new(bucket_width: Duration, step: f64, maximum: f64) -> Result<Self> {
@@ -60,8 +111,8 @@ impl ParabolicSar {
             extreme: None,
             acceleration: step,
             sar: None,
-            highs: std::collections::VecDeque::new(),
-            lows: std::collections::VecDeque::new(),
+            highs: LastTwo::default(),
+            lows: LastTwo::default(),
             live: None,
             snapshot: None,
         })
@@ -78,39 +129,37 @@ where
         let update = self.buckets.update(timestamp);
         if matches!(update, BucketUpdate::First | BucketUpdate::Append) {
             if let Some((live_high, live_low)) = self.live.take() {
-                self.highs.push_back(live_high);
-                self.lows.push_back(live_low);
-                while self.highs.len() > 2 {
-                    self.highs.pop_front();
-                }
-                while self.lows.len() > 2 {
-                    self.lows.pop_front();
-                }
+                self.highs.push(live_high);
+                self.lows.push(live_low);
             }
-            self.snapshot = Some((
-                self.long,
-                self.extreme,
-                self.acceleration,
-                self.sar,
-                self.highs.iter().copied().collect(),
-                self.lows.iter().copied().collect(),
-            ));
-        } else if let Some((long, extreme, acceleration, sar, highs, lows)) = self.snapshot.clone()
-        {
-            self.long = long;
-            self.extreme = extreme;
-            self.acceleration = acceleration;
-            self.sar = sar;
-            self.highs = highs.into_iter().collect();
-            self.lows = lows.into_iter().collect();
+            self.snapshot = Some(SarSnapshot {
+                long: self.long,
+                extreme: self.extreme,
+                acceleration: self.acceleration,
+                sar: self.sar,
+                highs: self.highs,
+                lows: self.lows,
+            });
+        } else if let Some(snap) = self.snapshot {
+            self.long = snap.long;
+            self.extreme = snap.extreme;
+            self.acceleration = snap.acceleration;
+            self.sar = snap.sar;
+            self.highs = snap.highs;
+            self.lows = snap.lows;
         }
         let (high, low) = (input.high(), input.low());
         self.live = Some((high, low));
 
+        if high.is_nan() || low.is_nan() {
+            self.sar = Some(f64::NAN);
+            return f64::NAN;
+        }
+
         // Seed from the first bar: long with the low as the initial SAR.
         let mut sar = match self.sar {
-            Some(sar) => sar,
-            None => {
+            Some(sar) if !sar.is_nan() => sar,
+            _ => {
                 self.extreme = Some(high);
                 self.acceleration = self.step;
                 self.sar = Some(low);
@@ -124,7 +173,14 @@ where
                 self.long = false;
                 self.extreme = Some(low);
                 self.acceleration = self.step;
-                sar = extreme;
+                // Wilder reversal clamp: short SAR cannot sit below the prior
+                // extreme, current bar's high, or immediately preceding bar's high.
+                sar = extreme.max(high);
+                if let Some(prev_high) = self.highs.last() {
+                    if !prev_high.is_nan() {
+                        sar = sar.max(prev_high);
+                    }
+                }
             } else {
                 if high > extreme {
                     extreme = high;
@@ -132,29 +188,38 @@ where
                 }
                 sar += self.acceleration * (extreme - sar);
                 // Wilder's clamp: never above the prior two sealed periods' lows.
-                for prior in self.lows.iter() {
-                    sar = sar.min(*prior);
+                for &prior in self.lows.as_slice() {
+                    if !prior.is_nan() {
+                        sar = sar.min(prior);
+                    }
                 }
                 self.extreme = Some(extreme);
+            }
+        } else if high > sar {
+            self.long = true;
+            self.extreme = Some(high);
+            self.acceleration = self.step;
+            // Wilder reversal clamp: long SAR cannot sit above the prior
+            // extreme, current bar's low, or immediately preceding bar's low.
+            sar = extreme.min(low);
+            if let Some(prev_low) = self.lows.last() {
+                if !prev_low.is_nan() {
+                    sar = sar.min(prev_low);
+                }
             }
         } else {
-            if high > sar {
-                self.long = true;
-                self.extreme = Some(high);
-                self.acceleration = self.step;
-                sar = extreme;
-            } else {
-                if low < extreme {
-                    extreme = low;
-                    self.acceleration = (self.acceleration + self.step).min(self.maximum);
-                }
-                sar += self.acceleration * (extreme - sar);
-                // Wilder's clamp: never below the prior two sealed periods' highs.
-                for prior in self.highs.iter() {
-                    sar = sar.max(*prior);
-                }
-                self.extreme = Some(extreme);
+            if low < extreme {
+                extreme = low;
+                self.acceleration = (self.acceleration + self.step).min(self.maximum);
             }
+            sar += self.acceleration * (extreme - sar);
+            // Wilder's clamp: never below the prior two sealed periods' highs.
+            for &prior in self.highs.as_slice() {
+                if !prior.is_nan() {
+                    sar = sar.max(prior);
+                }
+            }
+            self.extreme = Some(extreme);
         }
         self.sar = Some(sar);
         sar
@@ -246,5 +311,24 @@ mod tests {
         assert_eq!(r1, f1);
         assert_eq!(r2, f2);
         assert_eq!(revised.long, final_only.long);
+    }
+
+    #[test]
+    fn outside_reversal_bar_clamps_sar_against_current_and_prior_extremes() {
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut sar = ParabolicSar::default();
+        // Bar 0: long, EP = 12, SAR = 10.
+        assert_eq!(sar.next((t, bar(12.0, 10.0, 11.0))), 10.0);
+        // Bar 1: outside reversal bar breaks below SAR=10 while also printing a new high 15.
+        // Wilder reversal clamp must keep the new short SAR >= max(EP=12, cur_high=15, prev_high=12) = 15.
+        let short_sar = sar.next((t + chrono::Duration::days(1), bar(15.0, 9.0, 9.5)));
+        assert!(!sar.long);
+        assert_eq!(short_sar, 15.0);
+
+        // Bar 2: outside reversal bar breaks above SAR=15 while also printing a new low 6.
+        // Wilder reversal clamp must keep the new long SAR <= min(EP=9, cur_low=6, prev_low=9) = 6.
+        let long_sar = sar.next((t + chrono::Duration::days(2), bar(16.0, 6.0, 15.5)));
+        assert!(sar.long);
+        assert_eq!(long_sar, 6.0);
     }
 }

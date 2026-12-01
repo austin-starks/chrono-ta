@@ -37,7 +37,7 @@ impl BollingerBands {
     }
 
     pub fn new(duration: Duration, multiplier: f64) -> Result<Self> {
-        if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
+        if (duration.as_secs() == 0 && duration.subsec_nanos() == 0) || !multiplier.is_finite() {
             return Err(crate::errors::TaError::InvalidParameter);
         }
         Ok(Self {
@@ -109,6 +109,10 @@ mod tests {
     #[test]
     fn test_new() {
         assert!(BollingerBands::new(Duration::from_secs(0), 2_f64).is_err());
+        assert!(BollingerBands::new(Duration::from_secs(86400), f64::NAN).is_err());
+        assert!(BollingerBands::new(Duration::from_secs(86400), f64::INFINITY).is_err());
+        assert!(BollingerBands::new(Duration::from_secs(86400), f64::NEG_INFINITY).is_err());
+        assert!(BollingerBands::new(Duration::from_secs(86400), -2_f64).is_ok());
         assert!(BollingerBands::new(Duration::from_secs(86400), 2_f64).is_ok()); // 1 day
         assert!(BollingerBands::new(Duration::from_secs(172800), 2_f64).is_ok());
         // 2 days

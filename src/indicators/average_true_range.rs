@@ -22,6 +22,9 @@ pub struct AverageTrueRange {
     true_range: TrueRange,
     window: VecDeque<(DateTime<Utc>, f64)>,
     sum: f64,
+    /// Number of eviction/replacement mutations since the last exact resync.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
 }
 
 impl AverageTrueRange {
@@ -34,6 +37,7 @@ impl AverageTrueRange {
             true_range: TrueRange::new(bucket_width)?,
             window: VecDeque::new(),
             sum: 0.0,
+            ops_since_recompute: 0,
         })
     }
 
@@ -45,17 +49,38 @@ impl AverageTrueRange {
         self.true_range.bucket_width()
     }
 
-    fn remove_expired(&mut self, current_time: DateTime<Utc>) {
+    fn recompute_sum(&mut self) {
+        self.sum = self.window.iter().map(|&(_, v)| v).sum();
+        self.ops_since_recompute = 0;
+    }
+
+    fn subtract_value(&mut self, value: f64) -> bool {
+        let old_sum = self.sum;
+        self.sum -= value;
+        self.ops_since_recompute += 1;
+        !self.sum.is_finite()
+            || self.sum < 0.0
+            || (old_sum.abs() > 0.0 && self.sum.abs() < 0.25 * old_sum.abs())
+    }
+
+    fn remove_expired(&mut self, current_time: DateTime<Utc>) -> bool {
         let cutoff = cutoff_nanos(current_time, self.duration);
+        let mut need_resync = false;
         while self
             .window
             .front()
             .is_some_and(|&(timestamp, _)| timestamp_nanos(timestamp) <= cutoff)
         {
             if let Some((_, value)) = self.window.pop_front() {
-                self.sum -= value;
+                need_resync |= self.subtract_value(value);
             }
         }
+        if self.window.is_empty() {
+            self.sum = 0.0;
+            self.ops_since_recompute = 0;
+            need_resync = false;
+        }
+        need_resync
     }
 }
 
@@ -67,16 +92,29 @@ where
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let (true_range, update) = self.true_range.next_with_update(timestamp, &input);
-        self.remove_expired(timestamp);
+        let mut need_resync = self.remove_expired(timestamp);
 
         if update == BucketUpdate::Replace {
             if let Some((_, old_value)) = self.window.pop_back() {
-                self.sum -= old_value;
+                need_resync |= self.subtract_value(old_value);
+            }
+            if self.window.is_empty() {
+                self.sum = 0.0;
+                self.ops_since_recompute = 0;
+                need_resync = false;
             }
         }
 
         self.window.push_back((timestamp, true_range));
         self.sum += true_range;
+
+        if need_resync
+            || (!self.sum.is_finite() && true_range.is_finite())
+            || self.sum < 0.0
+            || self.ops_since_recompute >= self.window.len().max(64)
+        {
+            self.recompute_sum();
+        }
         self.sum / self.window.len() as f64
     }
 }
@@ -88,6 +126,7 @@ impl Reset for AverageTrueRange {
         self.true_range.reset();
         self.window.clear();
         self.sum = 0.0;
+        self.ops_since_recompute = 0;
     }
 }
 

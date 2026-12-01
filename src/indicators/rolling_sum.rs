@@ -21,6 +21,9 @@ pub struct RollingSum {
     window: VecDeque<(DateTime<Utc>, f64)>,
     sum: f64,
     detector: AdaptiveTimeDetector,
+    /// Number of eviction/replacement mutations since the last exact resync.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
 }
 
 impl RollingSum {
@@ -33,6 +36,7 @@ impl RollingSum {
             window: VecDeque::new(),
             sum: 0.0,
             detector: AdaptiveTimeDetector::new(duration),
+            ops_since_recompute: 0,
         })
     }
 
@@ -40,17 +44,36 @@ impl RollingSum {
         self.duration
     }
 
-    fn remove_expired(&mut self, current_time: DateTime<Utc>) {
+    fn recompute_sum(&mut self) {
+        self.sum = self.window.iter().map(|&(_, v)| v).sum();
+        self.ops_since_recompute = 0;
+    }
+
+    fn subtract_value(&mut self, value: f64) -> bool {
+        let old_sum = self.sum;
+        self.sum -= value;
+        self.ops_since_recompute += 1;
+        !self.sum.is_finite() || (old_sum.abs() > 0.0 && self.sum.abs() < 0.25 * old_sum.abs())
+    }
+
+    fn remove_expired(&mut self, current_time: DateTime<Utc>) -> bool {
         let cutoff = cutoff_nanos(current_time, self.duration);
+        let mut need_resync = false;
         while self
             .window
             .front()
             .is_some_and(|&(timestamp, _)| timestamp_nanos(timestamp) <= cutoff)
         {
             if let Some((_, value)) = self.window.pop_front() {
-                self.sum -= value;
+                need_resync |= self.subtract_value(value);
             }
         }
+        if self.window.is_empty() {
+            self.sum = 0.0;
+            self.ops_since_recompute = 0;
+            need_resync = false;
+        }
+        need_resync
     }
 }
 
@@ -59,16 +82,28 @@ impl Next<f64> for RollingSum {
 
     fn next(&mut self, (timestamp, value): (DateTime<Utc>, f64)) -> Self::Output {
         let replace = self.detector.should_replace(timestamp);
-        self.remove_expired(timestamp);
+        let mut need_resync = self.remove_expired(timestamp);
 
         if replace {
             if let Some((_, old_value)) = self.window.pop_back() {
-                self.sum -= old_value;
+                need_resync |= self.subtract_value(old_value);
+            }
+            if self.window.is_empty() {
+                self.sum = 0.0;
+                self.ops_since_recompute = 0;
+                need_resync = false;
             }
         }
 
         self.window.push_back((timestamp, value));
         self.sum += value;
+
+        if need_resync
+            || (!self.sum.is_finite() && value.is_finite())
+            || self.ops_since_recompute >= self.window.len().max(64)
+        {
+            self.recompute_sum();
+        }
         self.sum
     }
 }
@@ -79,6 +114,7 @@ impl Reset for RollingSum {
     fn reset(&mut self) {
         self.window.clear();
         self.sum = 0.0;
+        self.ops_since_recompute = 0;
         self.detector.reset();
     }
 }

@@ -9,6 +9,15 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration; // Change: use std::time::Duration
 
+/// Maximum peak-to-trough percentage decline over a closed elapsed-time window
+/// `[t - duration, t]`.
+///
+/// Defined for strictly positive price or equity series: non-positive peaks
+/// (`<= 0.0`) are guarded so they do not divide by zero or invert signs into
+/// bogus drawdowns. Unlike half-open `(t - duration, t]` rolling averages,
+/// `MaxDrawdown` retains the boundary observation at `t - duration` (expiring
+/// timestamps strictly `< t - duration`) so a decline spanning the full
+/// `duration` is captured.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct MaxDrawdown {
@@ -268,5 +277,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn guards_non_positive_peaks_and_recovers_from_nan() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+        // Non-positive series must not divide by zero or invert sign into bogus drawdowns.
+        let mut mdd = MaxDrawdown::new(Duration::from_secs(10)).unwrap();
+        assert_eq!(mdd.next((start, 0.0)), 0.0);
+        assert_eq!(mdd.next((start + chrono::Duration::seconds(1), -1.0)), 0.0);
+
+        let mut neg = MaxDrawdown::new(Duration::from_secs(10)).unwrap();
+        assert_eq!(neg.next((start, -10.0)), 0.0);
+        assert_eq!(neg.next((start + chrono::Duration::seconds(1), -2.0)), 0.0);
+
+        // NaN propagates while in-window and recovers after expiry.
+        let mut with_nan = MaxDrawdown::new(Duration::from_secs(2)).unwrap();
+        assert_eq!(with_nan.next((start, 100.0)), 0.0);
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(1), f64::NAN))
+            .is_nan());
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(2), 80.0))
+            .is_nan());
+        assert!(with_nan
+            .next((start + chrono::Duration::seconds(3), 40.0))
+            .is_nan());
+        // At t=4 (cutoff=2, strict `<`), t=1 (NaN) expired leaving [80, 40, 60] -> 50%.
+        assert_eq!(
+            with_nan.next((start + chrono::Duration::seconds(4), 60.0)),
+            50.0
+        );
     }
 }

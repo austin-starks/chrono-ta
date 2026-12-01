@@ -58,9 +58,7 @@ impl CommodityChannelIndex {
             .front()
             .is_some_and(|&(ts, _)| super::timestamp_nanos(ts) <= cutoff)
         {
-            if let Some((_, tp)) = self.bars.pop_front() {
-                self.tp_sum -= tp;
-            }
+            self.bars.pop_front();
         }
     }
 }
@@ -74,33 +72,49 @@ where
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let update = self.buckets.update(timestamp);
         if update == BucketUpdate::Replace {
-            if let Some((_, tp)) = self.bars.pop_back() {
-                self.tp_sum -= tp;
-            }
+            self.bars.pop_back();
         }
         let typical = (input.high() + input.low() + input.close()) / 3.0;
-        self.tp_sum += typical;
         self.bars.push_back((timestamp, typical));
         self.remove_expired(timestamp);
 
-        // The mean comes from the running sum; the mean deviation still needs
-        // one pass — it is defined around the current mean, so it cannot be
-        // maintained incrementally. The flat check is exact (highest == lowest)
-        // rather than `deviation == 0.0`: float dust in the running mean would
-        // otherwise miss a truly flat window and blow the ratio up.
+        // Mean deviation already requires scanning `self.bars`, so compute the
+        // shifted mean directly from `self.bars` (keeping `self.tp_sum` in sync)
+        // to eliminate running-sum drift, outlier loss, and permanent NaN
+        // poisoning.
+        if self.bars.is_empty() {
+            self.tp_sum = 0.0;
+            return 0.0;
+        }
         let n = self.bars.len() as f64;
-        let mean = self.tp_sum / n;
+        let anchor = self.bars[0].1;
         let mut highest = f64::NEG_INFINITY;
         let mut lowest = f64::INFINITY;
+        let mut shifted_sum = 0.0;
+        let mut raw_sum = 0.0;
+        let mut any_nan = false;
+        for &(_, tp) in &self.bars {
+            if tp.is_nan() {
+                any_nan = true;
+            }
+            highest = highest.max(tp);
+            lowest = lowest.min(tp);
+            shifted_sum += tp - anchor;
+            raw_sum += tp;
+        }
+        self.tp_sum = raw_sum;
+        if any_nan {
+            return f64::NAN;
+        }
+
+        let mean = anchor + shifted_sum / n;
         let mut dev_sum = 0.0;
-        for (_, tp) in self.bars.iter() {
-            highest = highest.max(*tp);
-            lowest = lowest.min(*tp);
+        for &(_, tp) in &self.bars {
             dev_sum += (tp - mean).abs();
         }
         let deviation = dev_sum / n;
-        let current = self.bars.back().map(|(_, tp)| *tp).unwrap_or(mean);
-        if highest == lowest {
+        let current = self.bars.back().map(|&(_, tp)| tp).unwrap_or(mean);
+        if highest == lowest || deviation == 0.0 {
             0.0
         } else {
             (current - mean) / (self.constant * deviation)

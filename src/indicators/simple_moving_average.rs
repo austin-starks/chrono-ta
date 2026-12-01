@@ -21,6 +21,9 @@ pub struct SimpleMovingAverage {
     /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
     cached_window: Option<i128>,
+    /// Number of eviction/replacement mutations since the last exact resync.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ops_since_recompute: usize,
 }
 
 impl SimpleMovingAverage {
@@ -38,6 +41,7 @@ impl SimpleMovingAverage {
             sum: 0.0,
             detector: AdaptiveTimeDetector::new(duration),
             cached_window: None,
+            ops_since_recompute: 0,
         })
     }
 
@@ -45,23 +49,39 @@ impl SimpleMovingAverage {
         (self.duration, self.window.clone(), self.sum)
     }
 
-    fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
+    fn recompute_sum(&mut self) {
+        self.sum = self.window.iter().map(|&(_, v)| v).sum();
+        self.ops_since_recompute = 0;
+    }
+
+    fn subtract_value(&mut self, value: f64) -> bool {
+        let old_sum = self.sum;
+        self.sum -= value;
+        self.ops_since_recompute += 1;
+        !self.sum.is_finite() || (old_sum.abs() > 0.0 && self.sum.abs() < 0.25 * old_sum.abs())
+    }
+
+    fn remove_old_data(&mut self, current_time: DateTime<Utc>) -> bool {
         let dur_nanos = *self
             .cached_window
             .get_or_insert_with(|| duration_nanos(self.duration));
         let cutoff_nanos = timestamp_nanos(current_time).saturating_sub(dur_nanos);
+        let mut need_resync = false;
         while self
             .window
             .front()
             .is_some_and(|&(time, _)| timestamp_nanos(time) <= cutoff_nanos)
         {
             if let Some((_, value)) = self.window.pop_front() {
-                self.sum -= value;
+                need_resync |= self.subtract_value(value);
             }
         }
         if self.window.is_empty() {
             self.sum = 0.0;
+            self.ops_since_recompute = 0;
+            need_resync = false;
         }
+        need_resync
     }
 }
 
@@ -73,21 +93,30 @@ impl Next<f64> for SimpleMovingAverage {
         let should_replace = self.detector.should_replace(timestamp);
 
         // ALWAYS remove old data first, regardless of replace/add
-        self.remove_old_data(timestamp);
+        let mut need_resync = self.remove_old_data(timestamp);
 
         if should_replace && !self.window.is_empty() {
             // Replace the last value in the same time bucket
             if let Some((_, old_value)) = self.window.pop_back() {
-                self.sum -= old_value;
+                need_resync |= self.subtract_value(old_value);
             }
             if self.window.is_empty() {
                 self.sum = 0.0;
+                self.ops_since_recompute = 0;
+                need_resync = false;
             }
         }
 
         // Add new data point
         self.window.push_back((timestamp, value));
         self.sum += value;
+
+        if need_resync
+            || (!self.sum.is_finite() && value.is_finite())
+            || self.ops_since_recompute >= self.window.len().max(64)
+        {
+            self.recompute_sum();
+        }
 
         // Calculate moving average
         if self.window.is_empty() {
@@ -104,6 +133,7 @@ impl Reset for SimpleMovingAverage {
     fn reset(&mut self) {
         self.window.clear();
         self.sum = 0.0;
+        self.ops_since_recompute = 0;
         self.detector.reset();
     }
 }

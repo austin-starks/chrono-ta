@@ -55,39 +55,77 @@ pub fn mean(values: &[f64]) -> f64 {
     sum(values) / values.len() as f64
 }
 
-/// Population variance. Computed as `E[X^2] - E[X]^2` using two
-/// vectorized passes' worth of accumulators in a single pass.
+/// SIMD-accelerated shifted two-pass `(mean, M2)` over a non-empty slice,
+/// where `M2 = sum((x - mean)^2)`.
 ///
-/// This is the same formulation as `StandardDeviation::next` so callers
-/// computing stats on a closed window get matching values.
+/// Shifting by `values[0]` gives exact `0.0` on constant series (such as
+/// repeated `0.1` or `100.10`) and avoids catastrophic cancellation when
+/// values share a large offset.
+pub(crate) fn shifted_mean_and_m2(values: &[f64]) -> (f64, f64) {
+    let n = values.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+
+    let n_f = n as f64;
+    let anchor = values[0];
+    if !anchor.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+
+    let anchor_vec = f64x4::splat(anchor);
+    let (chunks, remainder) = values.as_chunks::<LANES>();
+    let mut shifted_acc = f64x4::ZERO;
+    for &chunk in chunks {
+        let v = f64x4::new(chunk);
+        shifted_acc += v - anchor_vec;
+    }
+    let s_lanes = shifted_acc.to_array();
+    let mut shifted_sum = s_lanes[0] + s_lanes[1] + s_lanes[2] + s_lanes[3];
+    for &x in remainder {
+        shifted_sum += x - anchor;
+    }
+
+    let mean = anchor + shifted_sum / n_f;
+    if !mean.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+
+    let mean_vec = f64x4::splat(mean);
+    let mut sq_acc = f64x4::ZERO;
+    for &chunk in chunks {
+        let d = f64x4::new(chunk) - mean_vec;
+        sq_acc += d * d;
+    }
+    let q_lanes = sq_acc.to_array();
+    let mut m2 = q_lanes[0] + q_lanes[1] + q_lanes[2] + q_lanes[3];
+    for &x in remainder {
+        let d = x - mean;
+        m2 += d * d;
+    }
+
+    let clamped_m2 = if m2.is_finite() { m2.max(0.0) } else { m2 };
+    (mean, clamped_m2)
+}
+
+/// Population variance using a SIMD-accelerated shifted two-pass computation
+/// (`sum((x - mean)^2) / n`), clamped at `>= 0.0` for finite results while
+/// preserving `NaN` and infinities.
+///
+/// This matches [`StandardDeviation`](crate::indicators::StandardDeviation)
+/// without catastrophic cancellation on large offsets or constant series.
 pub fn variance(values: &[f64]) -> f64 {
     let n = values.len();
     if n == 0 {
         return 0.0;
     }
-
-    let (chunks, remainder) = values.as_chunks::<LANES>();
-
-    let mut sum_acc = f64x4::ZERO;
-    let mut sq_acc = f64x4::ZERO;
-    for &chunk in chunks {
-        let v = f64x4::new(chunk);
-        sum_acc += v;
-        sq_acc += v * v;
+    let (_, m2) = shifted_mean_and_m2(values);
+    let var = m2 / n as f64;
+    if var.is_finite() {
+        var.max(0.0)
+    } else {
+        var
     }
-
-    let s_lanes = sum_acc.to_array();
-    let q_lanes = sq_acc.to_array();
-    let mut s = s_lanes[0] + s_lanes[1] + s_lanes[2] + s_lanes[3];
-    let mut q = q_lanes[0] + q_lanes[1] + q_lanes[2] + q_lanes[3];
-    for &x in remainder {
-        s += x;
-        q += x * x;
-    }
-
-    let n_f = n as f64;
-    let mean = s / n_f;
-    (q - s * mean) / n_f
 }
 
 /// Population standard deviation.
@@ -123,10 +161,29 @@ pub(crate) fn variance_scalar(values: &[f64]) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    let s = sum_scalar(values);
-    let q = sum_squares_scalar(values);
-    let mean = s / n as f64;
-    (q - s * mean) / n as f64
+    let anchor = values[0];
+    if !anchor.is_finite() {
+        return f64::NAN;
+    }
+    let n_f = n as f64;
+    let shifted: f64 = values.iter().map(|&x| x - anchor).sum();
+    let mean = anchor + shifted / n_f;
+    if !mean.is_finite() {
+        return f64::NAN;
+    }
+    let m2: f64 = values
+        .iter()
+        .map(|&x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum();
+    let var = m2 / n_f;
+    if var.is_finite() {
+        var.max(0.0)
+    } else {
+        var
+    }
 }
 
 #[cfg(test)]
@@ -196,9 +253,28 @@ mod tests {
 
     #[test]
     fn std_dev_flat_is_zero_and_preserves_nan() {
+        assert_eq!(variance(&[100.10; 5]), 0.0);
         assert_eq!(std_dev(&[100.10; 5]), 0.0);
+        assert_eq!(variance(&[0.1; 3]), 0.0);
         assert_eq!(std_dev(&[0.1; 3]), 0.0);
+        assert!(variance(&[10.0, f64::NAN]).is_nan());
         assert!(std_dev(&[10.0, f64::NAN]).is_nan());
+        assert!(variance(&[f64::NAN, 10.0]).is_nan());
+        assert!(variance(&[10.0, f64::INFINITY]).is_nan());
+    }
+
+    #[test]
+    fn variance_avoids_catastrophic_cancellation_on_large_offsets() {
+        let base = 1e9;
+        let values = [base + 1.0, base + 2.0, base + 3.0, base + 4.0];
+        let v = variance(&values);
+        assert!((v - 1.25).abs() < 1e-12, "expected 1.25, got {v}");
+        let sd = std_dev(&values);
+        assert!(
+            (sd - 1.25_f64.sqrt()).abs() < 1e-12,
+            "expected {}, got {sd}",
+            1.25_f64.sqrt()
+        );
     }
 
     #[test]

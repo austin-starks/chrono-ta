@@ -54,7 +54,7 @@ That enables:
 - replacement of repeated updates within the current time bucket;
 - scalar streaming and batched processing through the same stateful API;
 - SIMD-backed batch paths for EMA and RSI, with scalar parity tests;
-- bounded storage for long-running windowed indicators.
+- exact elapsed-time windows without lossy subsampling.
 
 ## `chrono-ta` versus `ta`
 

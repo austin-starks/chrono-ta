@@ -9,6 +9,13 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Percentage rate of change over a closed elapsed-time window `[t - duration, t]`.
+///
+/// Unlike half-open `(t - duration, t]` rolling-window indicators such as
+/// [`SimpleMovingAverage`](crate::indicators::SimpleMovingAverage), `RateOfChange`
+/// intentionally retains the anchor observation at `t - duration` (expiring only
+/// timestamps strictly `< t - duration`) so a `duration`-long ROC compares `t`
+/// against the value observed `duration` ago.
 #[doc(alias = "ROC")]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]

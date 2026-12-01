@@ -16,17 +16,17 @@ use crate::{Close, Next, NextBatch, Reset, Volume};
 /// first bucket. Cumulative, so there is no window: the value is the running
 /// total since construction (or `reset`).
 ///
-/// Revisions inside `bucket_width` swap the current bucket's contribution:
-/// the included contribution is subtracted before the revised one is added,
-/// so a live bar never double-counts, and the comparison close never
-/// advances onto the bar being revised.
+/// Revisions inside `bucket_width` recompute directly from the sealed snapshot
+/// taken before the live bucket began, so repeated live revisions never
+/// double-count, accumulate floating-point drift, or stay poisoned by a
+/// transient `NaN`, and the comparison close never advances onto the live bar.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct OnBalanceVolume {
     buckets: FixedTimeBucket,
     previous_close: Option<f64>,
     current_close: Option<f64>,
-    current_contribution: f64,
+    sealed_value: f64,
     value: f64,
 }
 
@@ -39,13 +39,14 @@ impl OnBalanceVolume {
             buckets: FixedTimeBucket::new(bucket_width)?,
             previous_close: None,
             current_close: None,
-            current_contribution: 0.0,
+            sealed_value: 0.0,
             value: 0.0,
         })
     }
 
     fn contribution(&self, close: f64, volume: f64) -> f64 {
         match self.previous_close {
+            Some(prev) if close.is_nan() || prev.is_nan() || volume.is_nan() => f64::NAN,
             Some(prev) if close > prev => volume,
             Some(prev) if close < prev => -volume,
             _ => 0.0,
@@ -62,17 +63,21 @@ where
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let update = self.buckets.update(timestamp);
         let (close, volume) = (input.close(), input.volume());
-        if update == BucketUpdate::Append {
-            // The live bucket just sealed: its close becomes the comparison
-            // close for the new bucket.
-            self.previous_close = self.current_close;
-            self.current_contribution = 0.0;
-        } else {
-            self.value -= self.current_contribution;
+        match update {
+            BucketUpdate::First => {
+                self.sealed_value = 0.0;
+                self.previous_close = None;
+            }
+            BucketUpdate::Append => {
+                // The live bucket just sealed: snapshot its final value and close
+                // so the new bucket's revisions recompute cleanly from here.
+                self.sealed_value = self.value;
+                self.previous_close = self.current_close;
+            }
+            BucketUpdate::Replace => {}
         }
         self.current_close = Some(close);
-        self.current_contribution = self.contribution(close, volume);
-        self.value += self.current_contribution;
+        self.value = self.sealed_value + self.contribution(close, volume);
         self.value
     }
 }
@@ -84,7 +89,7 @@ impl Reset for OnBalanceVolume {
         self.buckets.reset();
         self.previous_close = None;
         self.current_close = None;
-        self.current_contribution = 0.0;
+        self.sealed_value = 0.0;
         self.value = 0.0;
     }
 }
@@ -150,6 +155,40 @@ mod tests {
         assert_eq!(
             obv.next((t + chrono::Duration::days(1), bar(9.0, 50.0))),
             -50.0
+        );
+    }
+
+    #[test]
+    fn sealed_snapshot_recovers_from_huge_and_nan_same_bucket_revisions() {
+        #[derive(Clone, Copy)]
+        struct RawBar(f64, f64);
+        impl Close for RawBar {
+            fn close(&self) -> f64 {
+                self.0
+            }
+        }
+        impl Volume for RawBar {
+            fn volume(&self) -> f64 {
+                self.1
+            }
+        }
+
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut obv = OnBalanceVolume::new(Duration::from_secs(86_400)).unwrap();
+        assert_eq!(obv.next((t, RawBar(10.0, 100.0))), 0.0);
+        assert_eq!(
+            obv.next((t + chrono::Duration::days(1), RawBar(11.0, 1.0))),
+            1.0
+        );
+        // Bucket 2 receives huge revision, then NaN, then settles to +2.0 -> exact 3.0.
+        let t2 = t + chrono::Duration::days(2);
+        let _ = obv.next((t2, RawBar(12.0, 1e16)));
+        assert!(obv
+            .next((t2 + chrono::Duration::hours(1), RawBar(12.0, f64::NAN)))
+            .is_nan());
+        assert_eq!(
+            obv.next((t2 + chrono::Duration::hours(2), RawBar(12.0, 2.0))),
+            3.0
         );
     }
 }

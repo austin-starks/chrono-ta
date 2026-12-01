@@ -173,7 +173,12 @@ impl DataItemBuilder {
             (self.open, self.high, self.low, self.close, self.volume)
         {
             // validate
-            if low <= open
+            if open.is_finite()
+                && high.is_finite()
+                && low.is_finite()
+                && close.is_finite()
+                && volume.is_finite()
+                && low <= open
                 && low <= close
                 && low <= high
                 && high >= open
@@ -247,6 +252,12 @@ mod tests {
             (20.0, 25.0, 15.0, 14.9, 7500.0),
             (20.0, 25.0, 15.0, 25.1, 7500.0),
             (20.0, 15.0, 25.0, 21.0, 7500.0),
+            (f64::NAN, 25.0, 15.0, 21.0, 7500.0),
+            (20.0, f64::INFINITY, 15.0, 21.0, 7500.0),
+            (20.0, 25.0, f64::NEG_INFINITY, 21.0, 7500.0),
+            (20.0, 25.0, 15.0, f64::NAN, 7500.0),
+            (20.0, 25.0, 15.0, 21.0, f64::INFINITY),
+            (20.0, 25.0, 15.0, 21.0, f64::NAN),
         ];
         for record in invalid_records {
             assert_invalid(record)

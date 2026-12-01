@@ -59,7 +59,7 @@ impl AdaptiveTimeDetector {
     /// * `duration` - The indicator's time window duration, used to determine bucketing strategy:
     ///   - Duration < 5 minutes: Uses second-level bucketing
     ///   - Duration < 1 day: Uses minute-level bucketing
-    ///   - Duration >= 1 day: Uses daily bucketing with 3.4 hour gap enforcement
+    ///   - Duration >= 1 day: Uses one observation per trading session (06:00 UTC rollover)
     pub fn new(duration: Duration) -> Self {
         let frequency = if duration < Duration::from_secs(5 * 60) {
             // Use second bucketing for very short-term indicators (< 5 minutes)
@@ -68,7 +68,7 @@ impl AdaptiveTimeDetector {
             // Use minute bucketing for short-term indicators (< 1 day)
             DetectedFrequency::Intraday(Duration::from_secs(60))
         } else {
-            // Use daily bucketing with gap enforcement for long-term indicators
+            // Use daily session bucketing (06:00 UTC rollover) for long-term indicators
             DetectedFrequency::DailyOHLC
         };
 
@@ -118,7 +118,9 @@ impl AdaptiveTimeDetector {
         // lets cross-crate callers (e.g. RSI/EMA in indicator hot loops)
         // inline this entire body, eliminating the call overhead.
         if self.intraday_bucket_seconds > 0 {
-            let current_bucket = timestamp.timestamp() / self.intraday_bucket_seconds;
+            let current_bucket = timestamp
+                .timestamp()
+                .div_euclid(self.intraday_bucket_seconds);
             let should_replace = current_bucket == self.last_minute_bucket;
             self.last_minute_bucket = current_bucket;
             return should_replace;
@@ -132,7 +134,7 @@ impl AdaptiveTimeDetector {
                 // self-heal so subsequent calls take the fast path above.
                 let bucket_seconds = (d.as_secs() as i64).max(1);
                 self.intraday_bucket_seconds = bucket_seconds;
-                let current_bucket = timestamp.timestamp() / bucket_seconds;
+                let current_bucket = timestamp.timestamp().div_euclid(bucket_seconds);
                 let should_replace = current_bucket == self.last_minute_bucket;
                 self.last_minute_bucket = current_bucket;
                 should_replace
@@ -366,5 +368,19 @@ mod tests {
         detector.last_timestamp = Some(Utc.with_ymd_and_hms(2024, 1, 2, 14, 30, 0).unwrap());
         assert!(detector.should_replace(Utc.with_ymd_and_hms(2024, 1, 2, 20, 0, 0).unwrap()));
         assert!(!detector.should_replace(Utc.with_ymd_and_hms(2024, 1, 3, 14, 30, 0).unwrap()));
+    }
+
+    #[test]
+    fn test_pre_1970_intraday_buckets_use_euclidean_division() {
+        let mut detector = AdaptiveTimeDetector::new(Duration::from_secs(15 * 60));
+        let pre_epoch_a = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 10).unwrap();
+        let pre_epoch_b = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 45).unwrap();
+        let post_epoch = Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 10).unwrap();
+
+        // Both pre-epoch timestamps fall in minute bucket -1.
+        assert!(!detector.should_replace(pre_epoch_a));
+        assert!(detector.should_replace(pre_epoch_b));
+        // Post-epoch timestamp falls in minute bucket 0 (must NOT collide with -1).
+        assert!(!detector.should_replace(post_epoch));
     }
 }

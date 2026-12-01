@@ -17,7 +17,7 @@ pub(crate) enum BucketUpdate {
 #[derive(Debug, Clone)]
 pub(crate) struct FixedTimeBucket {
     width: Duration,
-    current: Option<i64>,
+    current: Option<i128>,
 }
 
 impl FixedTimeBucket {
@@ -34,20 +34,12 @@ impl FixedTimeBucket {
     pub(crate) fn update(&mut self, timestamp: DateTime<Utc>) -> BucketUpdate {
         let width_nanos = super::duration_nanos(self.width);
         let ts_nanos = super::timestamp_nanos(timestamp);
-        let bucket_i128 = ts_nanos.div_euclid(width_nanos);
-        let bucket =
-            i64::try_from(bucket_i128).unwrap_or(if bucket_i128 < 0 { i64::MIN } else { i64::MAX });
+        let bucket = ts_nanos.div_euclid(width_nanos);
 
         let update = match self.current {
             None => BucketUpdate::First,
             Some(current) if current == bucket => BucketUpdate::Replace,
-            Some(current) => {
-                debug_assert!(
-                    bucket >= current,
-                    "indicator timestamps must be nondecreasing"
-                );
-                BucketUpdate::Append
-            }
+            Some(_) => BucketUpdate::Append,
         };
         self.current = Some(bucket);
         update
@@ -59,5 +51,34 @@ impl FixedTimeBucket {
 
     pub(crate) fn width(&self) -> Duration {
         self.width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn handles_out_of_order_timestamps_without_panicking() {
+        let mut buckets = FixedTimeBucket::new(Duration::from_secs(60)).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 1, 1, 10, 2, 0).unwrap();
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 10, 1, 0).unwrap();
+        assert_eq!(buckets.update(t1), BucketUpdate::First);
+        assert_eq!(buckets.update(t0), BucketUpdate::Append);
+        assert_eq!(
+            buckets.update(t0 + chrono::Duration::seconds(30)),
+            BucketUpdate::Replace
+        );
+    }
+
+    #[test]
+    fn handles_nanosecond_buckets_beyond_i64_range() {
+        let mut buckets = FixedTimeBucket::new(Duration::from_nanos(1)).unwrap();
+        let t_far_1 = Utc.with_ymd_and_hms(2500, 1, 1, 0, 0, 0).unwrap();
+        let t_far_2 = t_far_1 + chrono::Duration::nanoseconds(1);
+        assert_eq!(buckets.update(t_far_1), BucketUpdate::First);
+        assert_eq!(buckets.update(t_far_1), BucketUpdate::Replace);
+        assert_eq!(buckets.update(t_far_2), BucketUpdate::Append);
     }
 }
