@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.1 - 2026-12-01
+
+- Replaced naive sum-of-squares variance in `StandardDeviation` with sliding Welford + drift-guarded shifted two-pass recomputation and finite-only negative-roundoff clamping, eliminating flat-series `NaN` while preserving `NaN` on missing observations.
+- Fixed first-bar same-bucket replacement in `ExponentialMovingAverage`, `ParabolicSar`, and `Supertrend` so live stream revisions match final-bar replay.
+- Derived `ExponentialMovingAverage` smoothing units from `AdaptiveTimeDetector::bucket_width_secs()` so durations stay stable across all boundaries (`<60s`, `60s..5m`, `5m..1d`, `>=1d`).
+- Removed lossy `thin_window` (`MAX_WINDOW_SIZE = 500`) silent subsampling across all windowed indicators and migrated elapsed-time expiration to full `i128` nanoseconds (no 292-year `i64` truncation).
+- Added `BollingerBands::next_bands()` returning `BollingerBandsOutput` while delegating to `StandardDeviation`, updated `README.md`, and enforced `cargo clippy --all-targets --all-features -- -D warnings` in CI.
+
 ## 3.0.0 - 2026-10-22
 
 Daily-window outputs change for existing consumers, hence the major version.
