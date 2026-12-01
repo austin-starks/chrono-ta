@@ -1,28 +1,27 @@
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::fmt;
-use std::time::Duration; // Change: Use std::time::Duration
+use std::time::Duration;
 
 use crate::errors::Result;
-use crate::indicators::{AdaptiveTimeDetector, StandardDeviation as Sd};
+use crate::indicators::StandardDeviation as Sd;
 use crate::{Next, NextBatch, Reset};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// Bollinger Bands over an elapsed-time window.
+///
+/// For 3.x API compatibility, [`Next::next`] returns the single scalar band
+/// `average + sd * multiplier` (upper band for positive `multiplier`, lower
+/// band for negative `multiplier`, midline for `0.0`). Call [`Self::next_bands`]
+/// to receive all three lines as [`BollingerBandsOutput`].
 #[doc(alias = "BB")]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
 pub struct BollingerBands {
-    duration: Duration, // Now std::time::Duration
+    duration: Duration,
     multiplier: f64,
     sd: Sd,
-    window: VecDeque<(DateTime<Utc>, f64)>,
-    detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration` (computed once on first use)
-    /// so `next()` skips a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,21 +33,17 @@ pub struct BollingerBandsOutput {
 
 impl BollingerBands {
     pub fn get_window(&self) -> VecDeque<(DateTime<Utc>, f64)> {
-        self.window.clone()
+        self.sd.get_window()
     }
 
     pub fn new(duration: Duration, multiplier: f64) -> Result<Self> {
-        // Change: Check for zero duration (std::time::Duration can't be negative)
         if duration.as_secs() == 0 && duration.subsec_nanos() == 0 {
             return Err(crate::errors::TaError::InvalidParameter);
         }
         Ok(Self {
             duration,
             multiplier,
-            sd: Sd::new(duration)?, // Pass std::time::Duration
-            window: VecDeque::new(),
-            detector: AdaptiveTimeDetector::new(duration),
-            cached_window: None,
+            sd: Sd::new(duration)?,
         })
     }
 
@@ -56,16 +51,15 @@ impl BollingerBands {
         self.multiplier
     }
 
-    fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
-        // Change: Convert std::time::Duration to chrono::Duration for date arithmetic
-        let dur_nanos = *self
-            .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos
-        }) {
-            self.window.pop_front();
+    /// Advances the indicator and returns the midline, upper, and lower bands.
+    pub fn next_bands(&mut self, input: (DateTime<Utc>, f64)) -> BollingerBandsOutput {
+        let sd = self.sd.next(input);
+        let average = self.sd.mean();
+        let spread = sd * self.multiplier.abs();
+        BollingerBandsOutput {
+            average,
+            upper: average + spread,
+            lower: average - spread,
         }
     }
 }
@@ -73,25 +67,13 @@ impl BollingerBands {
 impl Next<f64> for BollingerBands {
     type Output = f64;
 
-    fn next(&mut self, (timestamp, value): (DateTime<Utc>, f64)) -> Self::Output {
-        // Check if we should replace the last value (same time bucket)
-        let should_replace = self.detector.should_replace(timestamp);
-
-        // ALWAYS remove old data first, regardless of replace/add
-        self.remove_old_data(timestamp);
-
-        if should_replace && !self.window.is_empty() {
-            // Replace the last value in the same time bucket
-            self.window.pop_back();
-        }
-
-        // Add the new data point
-        self.window.push_back((timestamp, value));
-
-        // Calculate the mean and standard deviation based on the current window
-        let values: Vec<f64> = self.window.iter().map(|&(_, val)| val).collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let sd = self.sd.next((timestamp, value));
+    /// Advances the indicator and returns `average + sd * multiplier`.
+    ///
+    /// Use [`Self::next_bands`] when you need `average`, `upper`, and `lower`
+    /// together as [`BollingerBandsOutput`].
+    fn next(&mut self, input: (DateTime<Utc>, f64)) -> Self::Output {
+        let sd = self.sd.next(input);
+        let mean = self.sd.mean();
         mean + sd * self.multiplier
     }
 }
@@ -101,21 +83,17 @@ impl NextBatch<f64> for BollingerBands {}
 impl Reset for BollingerBands {
     fn reset(&mut self) {
         self.sd.reset();
-        self.window.clear();
-        self.detector.reset();
     }
 }
 
 impl Default for BollingerBands {
     fn default() -> Self {
-        // Change: Use Duration::from_secs for 14 days
         Self::new(Duration::from_secs(14 * 24 * 60 * 60), 2_f64).unwrap()
     }
 }
 
 impl fmt::Display for BollingerBands {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // Change: Display duration in seconds
         write!(f, "BB({}s, {})", self.duration.as_secs(), self.multiplier)
     }
 }
@@ -124,13 +102,12 @@ impl fmt::Display for BollingerBands {
 mod tests {
     use super::*;
     use crate::test_helper::*;
-    use chrono::Utc;
+    use chrono::{TimeZone, Utc};
 
     test_indicator!(BollingerBands);
 
     #[test]
     fn test_new() {
-        // Change: Use std::time::Duration constructors
         assert!(BollingerBands::new(Duration::from_secs(0), 2_f64).is_err());
         assert!(BollingerBands::new(Duration::from_secs(86400), 2_f64).is_ok()); // 1 day
         assert!(BollingerBands::new(Duration::from_secs(172800), 2_f64).is_ok());
@@ -142,7 +119,6 @@ mod tests {
         let mut bb = BollingerBands::new(Duration::from_secs(3 * 86400), 2.0).unwrap(); // 3 days
         let now = Utc::now();
 
-        // Use chrono::Duration for date arithmetic
         let a = bb.next((now, 2.0));
         let b = bb.next((now + chrono::Duration::days(1), 5.0));
         let c = bb.next((now + chrono::Duration::days(2), 1.0));
@@ -152,6 +128,65 @@ mod tests {
         assert_eq!(round(b), 6.5);
         assert_eq!(round(c), 6.066);
         assert_eq!(round(d), 8.562);
+    }
+
+    #[test]
+    fn test_next_bands_returns_all_three_lines() {
+        let mut bb = BollingerBands::new(Duration::from_secs(3 * 86400), 2.0).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+
+        let a = bb.next_bands((now, 2.0));
+        assert_eq!(
+            a,
+            BollingerBandsOutput {
+                average: 2.0,
+                upper: 2.0,
+                lower: 2.0
+            }
+        );
+
+        let b = bb.next_bands((now + chrono::Duration::days(1), 5.0));
+        assert_eq!(round(b.average), 3.5);
+        assert_eq!(round(b.upper), 6.5);
+        assert_eq!(round(b.lower), 0.5);
+    }
+
+    #[test]
+    fn test_flat_series_never_nan() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 14, 30, 0).unwrap();
+        let mut bb = BollingerBands::new(Duration::from_secs(3600), 2.0).unwrap();
+        for i in 0..5 {
+            let out = bb.next_bands((base + chrono::Duration::minutes(i), 100.10));
+            assert_eq!(out.average, 100.10);
+            assert_eq!(out.upper, 100.10);
+            assert_eq!(out.lower, 100.10);
+        }
+    }
+
+    #[test]
+    fn test_nan_is_preserved_and_recovers_after_expiry() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 21, 0, 0).unwrap();
+        let mut bb = BollingerBands::new(Duration::from_secs(2 * 86_400), 2.0).unwrap();
+
+        assert_eq!(bb.next((base, 10.0)), 10.0);
+        let out = bb.next_bands((base + chrono::Duration::days(1), f64::NAN));
+        assert!(out.average.is_nan());
+        assert!(out.upper.is_nan());
+        assert!(out.lower.is_nan());
+
+        // Day 2 still has day 1's NaN in window.
+        assert!(bb.next((base + chrono::Duration::days(2), 20.0)).is_nan());
+
+        // Day 3 expires day 1's NaN, leaving [20.0, 30.0]: mean=25, sd=5, bands=[15, 35].
+        let recovered = bb.next_bands((base + chrono::Duration::days(3), 30.0));
+        assert_eq!(
+            recovered,
+            BollingerBandsOutput {
+                average: 25.0,
+                upper: 35.0,
+                lower: 15.0
+            }
+        );
     }
 
     #[test]

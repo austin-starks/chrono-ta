@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{cutoff_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{errors::Result, Next, NextBatch, Reset};
 
 /// Returns the newest observation at or before `timestamp - duration`.
@@ -38,12 +38,8 @@ impl Lag {
         self.duration
     }
 
-    fn target_nanos(&self, timestamp: DateTime<Utc>) -> i64 {
-        let duration_nanos = i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX);
-        timestamp
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(duration_nanos)
+    fn target_nanos(&self, timestamp: DateTime<Utc>) -> i128 {
+        cutoff_nanos(timestamp, self.duration)
     }
 }
 
@@ -59,16 +55,17 @@ impl Next<f64> for Lag {
 
         let target = self.target_nanos(timestamp);
         while self.history.len() > 1
-            && self.history.get(1).is_some_and(|(candidate, _)| {
-                candidate.timestamp_nanos_opt().unwrap_or(i64::MAX) <= target
-            })
+            && self
+                .history
+                .get(1)
+                .is_some_and(|&(candidate, _)| timestamp_nanos(candidate) <= target)
         {
             self.history.pop_front();
         }
 
-        self.history.front().and_then(|(candidate, value)| {
-            (candidate.timestamp_nanos_opt().unwrap_or(i64::MAX) <= target).then_some(*value)
-        })
+        self.history
+            .front()
+            .and_then(|&(candidate, value)| (timestamp_nanos(candidate) <= target).then_some(value))
     }
 }
 

@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn empty_and_single() {
         assert_eq!(ema(&[], 0.5), Vec::<f64>::new());
-        assert_eq!(ema(&[3.14], 0.5), vec![3.14]);
+        assert_eq!(ema(&[42.5], 0.5), vec![42.5]);
     }
 
     #[test]

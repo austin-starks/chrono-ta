@@ -81,11 +81,8 @@ impl IchimokuCloud {
         })
     }
 
-    fn cutoff_nanos(window: Duration, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(window: Duration, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, window)
     }
 
     fn midpoint(ext: &SlidingExtrema, live_high: f64, live_low: f64) -> f64 {
@@ -98,7 +95,7 @@ impl IchimokuCloud {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _, _, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             self.bars.pop_front();
         }

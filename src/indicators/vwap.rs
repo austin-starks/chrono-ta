@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::fixed_time_bucket::{BucketUpdate, FixedTimeBucket};
+use super::{cutoff_nanos, timestamp_nanos};
 use crate::{errors::Result, Close, High, Low, Next, NextBatch, Reset, Volume};
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -76,14 +77,12 @@ impl RollingVwap {
     }
 
     fn remove_expired(&mut self, current_time: DateTime<Utc>) {
-        let duration_nanos = i64::try_from(self.duration.as_nanos()).unwrap_or(i64::MAX);
-        let cutoff = current_time
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(duration_nanos);
-        while self.window.front().is_some_and(|point| {
-            point.timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff
-        }) {
+        let cutoff = cutoff_nanos(current_time, self.duration);
+        while self
+            .window
+            .front()
+            .is_some_and(|point| timestamp_nanos(point.timestamp) <= cutoff)
+        {
             if let Some(expired) = self.window.pop_front() {
                 self.price_volume -= expired.price_volume;
                 self.volume -= expired.volume;

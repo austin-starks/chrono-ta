@@ -12,12 +12,11 @@ const LANES: usize = 4;
 /// strict left-to-right scalar sum by ~1 ULP per element. Parity tests
 /// use a relative tolerance, not bit-exact equality.
 pub fn sum(values: &[f64]) -> f64 {
-    let chunks = values.chunks_exact(LANES);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = values.as_chunks::<LANES>();
 
     let mut acc = f64x4::ZERO;
-    for chunk in chunks {
-        let v = f64x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in chunks {
+        let v = f64x4::new(chunk);
         acc += v;
     }
 
@@ -31,12 +30,11 @@ pub fn sum(values: &[f64]) -> f64 {
 
 /// SIMD sum of squares.
 pub fn sum_squares(values: &[f64]) -> f64 {
-    let chunks = values.chunks_exact(LANES);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = values.as_chunks::<LANES>();
 
     let mut acc = f64x4::ZERO;
-    for chunk in chunks {
-        let v = f64x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in chunks {
+        let v = f64x4::new(chunk);
         acc += v * v;
     }
 
@@ -68,13 +66,12 @@ pub fn variance(values: &[f64]) -> f64 {
         return 0.0;
     }
 
-    let chunks = values.chunks_exact(LANES);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = values.as_chunks::<LANES>();
 
     let mut sum_acc = f64x4::ZERO;
     let mut sq_acc = f64x4::ZERO;
-    for chunk in chunks {
-        let v = f64x4::new([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in chunks {
+        let v = f64x4::new(chunk);
         sum_acc += v;
         sq_acc += v * v;
     }
@@ -95,7 +92,9 @@ pub fn variance(values: &[f64]) -> f64 {
 
 /// Population standard deviation.
 pub fn std_dev(values: &[f64]) -> f64 {
-    variance(values).sqrt()
+    let var = variance(values);
+    let clamped = if var.is_finite() { var.max(0.0) } else { var };
+    clamped.sqrt()
 }
 
 // --- Scalar reference implementations (used in parity tests) ---
@@ -193,6 +192,13 @@ mod tests {
                 rv
             );
         }
+    }
+
+    #[test]
+    fn std_dev_flat_is_zero_and_preserves_nan() {
+        assert_eq!(std_dev(&[100.10; 5]), 0.0);
+        assert_eq!(std_dev(&[0.1; 3]), 0.0);
+        assert!(std_dev(&[10.0, f64::NAN]).is_nan());
     }
 
     #[test]

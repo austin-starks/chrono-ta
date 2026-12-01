@@ -46,11 +46,8 @@ impl WilliamsR {
         })
     }
 
-    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, self.window)
     }
 
     fn remove_expired(&mut self, now: DateTime<Utc>) {
@@ -58,7 +55,7 @@ impl WilliamsR {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _, _, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             self.bars.pop_front();
         }
@@ -157,11 +154,8 @@ mod tests {
     #[test]
     fn close_at_high_reads_zero() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut w = WilliamsR::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut w =
+            WilliamsR::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400)).unwrap();
         let mut out = 0.0;
         for (i, c) in [8.0, 9.0, 10.0].iter().enumerate() {
             out = w.next((

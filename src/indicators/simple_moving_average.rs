@@ -2,15 +2,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{errors::Result, Next, NextBatch, Reset};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
 
 #[doc(alias = "SMA")]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -20,11 +16,11 @@ pub struct SimpleMovingAverage {
     window: VecDeque<(DateTime<Utc>, f64)>,
     sum: f64,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration`, computed once on first use
-    /// so `next()` avoids a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration`, computed once on first use
+    /// so `next()` avoids repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
 }
 
 impl SimpleMovingAverage {
@@ -52,60 +48,20 @@ impl SimpleMovingAverage {
     fn remove_old_data(&mut self, current_time: DateTime<Utc>) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_time.timestamp_nanos_opt().unwrap_or(i64::MIN) - dur_nanos;
-        while self.window.front().map_or(false, |(time, _)| {
-            time.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff_nanos
-        }) {
+            .get_or_insert_with(|| duration_nanos(self.duration));
+        let cutoff_nanos = timestamp_nanos(current_time).saturating_sub(dur_nanos);
+        while self
+            .window
+            .front()
+            .is_some_and(|&(time, _)| timestamp_nanos(time) <= cutoff_nanos)
+        {
             if let Some((_, value)) = self.window.pop_front() {
                 self.sum -= value;
             }
         }
-    }
-
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
+        if self.window.is_empty() {
+            self.sum = 0.0;
         }
-
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
-        }
-
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-        let mut new_sum = 0.0;
-
-        // Keep oldest entries
-        for i in 0..middle_start.min(len) {
-            let entry = self.window[i];
-            new_sum += entry.1;
-            new_window.push_back(entry);
-        }
-
-        // Thin middle - keep every other entry
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                let entry = self.window[i];
-                new_sum += entry.1;
-                new_window.push_back(entry);
-            }
-            keep = !keep;
-        }
-
-        // Keep newest entries
-        for i in middle_end..len {
-            let entry = self.window[i];
-            new_sum += entry.1;
-            new_window.push_back(entry);
-        }
-
-        self.window = new_window;
-        self.sum = new_sum;
     }
 }
 
@@ -124,14 +80,14 @@ impl Next<f64> for SimpleMovingAverage {
             if let Some((_, old_value)) = self.window.pop_back() {
                 self.sum -= old_value;
             }
+            if self.window.is_empty() {
+                self.sum = 0.0;
+            }
         }
 
         // Add new data point
         self.window.push_back((timestamp, value));
         self.sum += value;
-
-        // Thin window if it exceeds max size (sparse sampling for memory efficiency)
-        self.thin_window();
 
         // Calculate moving average
         if self.window.is_empty() {
@@ -221,5 +177,45 @@ mod tests {
     fn test_display() {
         let indicator = SimpleMovingAverage::new(Duration::from_secs(7)).unwrap();
         assert_eq!(format!("{}", indicator), "SMA(7s)");
+    }
+
+    #[test]
+    fn test_large_window_does_not_subsample() {
+        // 10-hour 1-minute SMA (600 bars) must retain all 600 bars and compute the exact mean.
+        let base = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        let mut sma = SimpleMovingAverage::new(Duration::from_secs(10 * 3600)).unwrap();
+        let mut total = 0.0;
+        let mut got = 0.0;
+        for i in 0..600i64 {
+            // Put a distinct spike at bar 200 (formerly inside the thinned middle).
+            let v = if i == 200 { 6100.0 } else { 100.0 };
+            total += v;
+            got = sma.next((base + chrono::Duration::minutes(i), v));
+        }
+        assert_eq!(sma.get_window().len(), 600);
+        let expected = total / 600.0;
+        assert!(
+            (got - expected).abs() < 1e-10,
+            "got {got}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_multi_century_duration_does_not_truncate_at_292_years() {
+        // 400-year window: 1700 -> 2025 is 325 years (< 400 years), so both
+        // observations must remain in the window and average to 20.0.
+        let four_hundred_years = Duration::from_secs(400 * 365 * 86_400);
+        let mut sma = SimpleMovingAverage::new(four_hundred_years).unwrap();
+        let t_1700 = Utc.with_ymd_and_hms(1700, 1, 1, 12, 0, 0).unwrap();
+        let t_2025 = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+        let t_2101 = Utc.with_ymd_and_hms(2101, 1, 1, 12, 0, 0).unwrap();
+
+        assert_eq!(sma.next((t_1700, 10.0)), 10.0);
+        assert_eq!(sma.next((t_2025, 30.0)), 20.0);
+        assert_eq!(sma.get_window().len(), 2);
+
+        // 2101 is > 400 years after 1700 (expires 1700), but only 76 years after 2025.
+        assert_eq!(sma.next((t_2101, 50.0)), 40.0);
+        assert_eq!(sma.get_window().len(), 2);
     }
 }

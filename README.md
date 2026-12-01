@@ -106,16 +106,16 @@ use chrono_ta::indicators::ExponentialMovingAverage;
 use chrono_ta::Next;
 use std::time::Duration;
 
-let mut ema = ExponentialMovingAverage::new(Duration::from_secs(3 * 60)).unwrap();
+let mut ema = ExponentialMovingAverage::new(Duration::from_secs(3 * 86_400)).unwrap();
 let start = Utc.with_ymd_and_hms(2026, 9, 20, 14, 30, 0).unwrap();
 
 assert_eq!(ema.next((start, 2.0)), 2.0);
 assert_eq!(
-    ema.next((start + ChronoDuration::minutes(1), 5.0)),
+    ema.next((start + ChronoDuration::days(1), 5.0)),
     3.5
 );
 assert_eq!(
-    ema.next((start + ChronoDuration::minutes(2), 1.0)),
+    ema.next((start + ChronoDuration::days(2), 1.0)),
     2.25
 );
 ```
@@ -395,16 +395,16 @@ contiguous slices.
 
 | Family | Indicators |
 |---|---|
-| Trend and composition | Exponential Moving Average, Simple Moving Average, Rolling Sum, Lag / Value Ago, Cross Above, Cross Below |
-| Momentum | Relative Strength Index, Rate of Change |
+| Trend and channels | Exponential Moving Average, Simple Moving Average, Rolling Sum, Lag / Value Ago, Cross Above, Cross Below, Donchian Channel, Keltner Channel, Supertrend, Ichimoku Cloud, Parabolic SAR |
+| Momentum | Relative Strength Index, Rate of Change, Stochastic, Commodity Channel Index (CCI), Williams %R, Money Flow Index (MFI) |
 | Volatility | Bollinger Bands, Standard Deviation, Mean Absolute Deviation, True Range, Average True Range |
-| Volume | Rolling VWAP, Anchored VWAP |
+| Volume | Rolling VWAP, Anchored VWAP, On-Balance Volume (OBV), Accumulation/Distribution Line (ADL), Chaikin Money Flow (CMF) |
 | Extrema and risk | Minimum, Maximum, Max Drawdown, Max Drawup |
 
-The narrower catalog is intentional. Indicators present in upstream `ta`, such
-as MACD, stochastic oscillators, and OBV, are not currently implemented
-here. Do not select this crate on the assumption that every upstream indicator
-is available.
+Some indicators present in upstream `ta`, such as a standalone MACD struct, are
+not provided directly (MACD can be composed from `ExponentialMovingAverage`). Do
+not select this crate on the assumption that every upstream `ta` API is present
+one-for-one.
 
 `AverageTrueRange` is the arithmetic mean of true ranges inside an elapsed-time
 window; it is not Wilder's observation-count recurrence. `RollingVwap` expires

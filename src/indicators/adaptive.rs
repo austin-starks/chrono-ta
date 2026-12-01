@@ -96,6 +96,18 @@ impl AdaptiveTimeDetector {
         &self.frequency
     }
 
+    /// Effective bucket width in seconds for this detector's cadence:
+    /// - `< 5 minutes`: 1 second
+    /// - `5 minutes .. 1 day`: 60 seconds
+    /// - `>= 1 day`: 86,400 seconds (one trading session / day)
+    pub(crate) fn bucket_width_secs(&self) -> f64 {
+        match &self.frequency {
+            DetectedFrequency::Intraday(d) => d.as_secs_f64().max(1.0),
+            DetectedFrequency::DailyOHLC => 86_400.0,
+            DetectedFrequency::Unknown => 1.0,
+        }
+    }
+
     /// Process a new timestamp and determine if it should replace the previous value
     /// Returns true if this is a duplicate within the same time bucket (should replace)
     /// Returns false if this is a new time period (should append)
@@ -239,7 +251,7 @@ mod tests {
             DetectedFrequency::Intraday(d) if d.as_secs() == 60
         ));
 
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // First data point
         assert!(!detector.should_replace(base));
@@ -275,7 +287,7 @@ mod tests {
     #[test]
     fn test_reset() {
         let mut detector = AdaptiveTimeDetector::new(Duration::from_secs(86400));
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // Use detector
         detector.should_replace(base);
@@ -311,7 +323,7 @@ mod tests {
             last_timestamp: None,
         };
 
-        let base = Utc.ymd(2024, 1, 1).and_hms(9, 30, 0);
+        let base = Utc.with_ymd_and_hms(2024, 1, 1, 9, 30, 0).unwrap();
 
         // First call goes through the fallback path
         assert!(!detector.should_replace(base));

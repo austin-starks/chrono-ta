@@ -22,8 +22,8 @@ struct EmaCrossStrategy {
 impl EmaCrossStrategy {
     fn new() -> Result<Self, TaError> {
         Ok(Self {
-            fast: ExponentialMovingAverage::new(Duration::from_secs(2 * 60))?,
-            slow: ExponentialMovingAverage::new(Duration::from_secs(5 * 60))?,
+            fast: ExponentialMovingAverage::new(Duration::from_secs(5 * 60))?,
+            slow: ExponentialMovingAverage::new(Duration::from_secs(10 * 60))?,
             cross_above: CrossAbove::new(Duration::from_secs(60))?,
             cross_below: CrossBelow::new(Duration::from_secs(60))?,
         })

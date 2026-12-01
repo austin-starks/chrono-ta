@@ -68,11 +68,8 @@ impl MoneyFlowIndex {
         }
     }
 
-    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, self.window)
     }
 
     fn add_contrib(&mut self, c: f64) {
@@ -104,7 +101,7 @@ impl MoneyFlowIndex {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             self.bars.pop_front();
             if let Some(c) = self.contrib.pop_front() {
@@ -213,11 +210,9 @@ mod tests {
     #[test]
     fn all_up_flow_reads_100() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut mfi = MoneyFlowIndex::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut mfi =
+            MoneyFlowIndex::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400))
+                .unwrap();
         let mut out = 0.0;
         for (i, tp) in [10.0, 11.0, 12.0].iter().enumerate() {
             out = mfi.next((t + chrono::Duration::days(i as i64), bar(*tp, 100.0)));
@@ -228,11 +223,9 @@ mod tests {
     #[test]
     fn balanced_flow_reads_50() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut mfi = MoneyFlowIndex::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut mfi =
+            MoneyFlowIndex::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400))
+                .unwrap();
         let mut out = 0.0;
         // Up flow 11×100, down flow 10×100 → MR = 1.1 → 100 − 100/2.1.
         for (i, tp) in [10.0, 11.0, 10.0].iter().enumerate() {

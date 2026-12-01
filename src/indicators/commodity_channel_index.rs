@@ -47,11 +47,8 @@ impl CommodityChannelIndex {
         })
     }
 
-    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, self.window)
     }
 
     fn remove_expired(&mut self, now: DateTime<Utc>) {
@@ -59,7 +56,7 @@ impl CommodityChannelIndex {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             if let Some((_, tp)) = self.bars.pop_front() {
                 self.tp_sum -= tp;

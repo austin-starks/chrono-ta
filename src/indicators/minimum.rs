@@ -3,15 +3,11 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::errors::Result;
-use crate::indicators::AdaptiveTimeDetector;
+use crate::indicators::{duration_nanos, timestamp_nanos, AdaptiveTimeDetector};
 use crate::{Next, NextBatch, Reset};
 use chrono::{DateTime, Utc};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-
-const MAX_WINDOW_SIZE: usize = 500;
-const KEEP_OLDEST: usize = 10;
-const KEEP_RECENT: usize = 100;
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Debug, Clone)]
@@ -22,21 +18,21 @@ pub struct Minimum {
     /// repeated `DateTime` conversion from the no-expiry hot path without
     /// changing the serialized indicator state.
     #[cfg_attr(feature = "serde", serde(skip))]
-    window_nanos: VecDeque<i64>,
+    window_nanos: VecDeque<i128>,
     detector: AdaptiveTimeDetector,
-    /// Cached `chrono::Duration` form of `duration` (computed once on first use)
-    /// so `next()` skips a `from_std` conversion every call. Not serialized;
-    /// lazily recomputed after deserialization.
+    /// Cached nanosecond form of `duration` (computed once on first use)
+    /// so `next()` skips repeated conversions. Not serialized; lazily
+    /// recomputed after deserialization.
     #[cfg_attr(feature = "serde", serde(skip))]
-    cached_window: Option<i64>,
+    cached_window: Option<i128>,
     /// Monotonic-increasing candidate deque over the *sealed* points (every
     /// point except the current/newest): entries run in increasing time (front
     /// oldest) and strictly increasing value, so `front()` is the min over the
     /// sealed points. Combined with the current point it gives the window min in
-    /// O(1) amortized instead of an O(window) scan. Transient — rebuilt after a
-    /// thin and defensively after a deserialize. Never a persisted contract.
+    /// O(1) amortized instead of an O(window) scan. Transient — rebuilt
+    /// defensively after a deserialize. Never a persisted contract.
     #[cfg_attr(feature = "serde", serde(skip))]
-    mono: VecDeque<(i64, f64)>,
+    mono: VecDeque<(i128, f64)>,
 }
 
 impl Minimum {
@@ -70,30 +66,30 @@ impl Minimum {
     }
 
     /// Rebuild `mono` from the *sealed* points (`window[..len-1]`) in O(n).
-    /// Called after a thin (which drops interior points) and defensively after
-    /// a deserialize, where `mono` deserializes empty while `window` is populated.
+    /// Called defensively after a deserialize, where `mono` deserializes empty
+    /// while `window` is populated.
     fn rebuild_transients(&mut self) {
         self.window_nanos.clear();
         self.mono.clear();
         let sealed_len = self.window.len().saturating_sub(1);
         for (index, &(timestamp, value)) in self.window.iter().enumerate() {
-            let timestamp_nanos = timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN);
-            self.window_nanos.push_back(timestamp_nanos);
+            let ts_nanos = timestamp_nanos(timestamp);
+            self.window_nanos.push_back(ts_nanos);
             if index >= sealed_len {
                 continue;
             }
-            while self.mono.back().map_or(false, |&(_, bv)| bv >= value) {
+            while self.mono.back().is_some_and(|&(_, bv)| bv >= value) {
                 self.mono.pop_back();
             }
-            self.mono.push_back((timestamp_nanos, value));
+            self.mono.push_back((ts_nanos, value));
         }
     }
 
-    fn remove_old(&mut self, current_nanos: i64) {
+    fn remove_old(&mut self, current_nanos: i128) {
         let dur_nanos = *self
             .cached_window
-            .get_or_insert_with(|| self.duration.as_nanos() as i64);
-        let cutoff_nanos = current_nanos - dur_nanos;
+            .get_or_insert_with(|| duration_nanos(self.duration));
+        let cutoff_nanos = current_nanos.saturating_sub(dur_nanos);
         while self
             .window_nanos
             .front()
@@ -111,40 +107,6 @@ impl Minimum {
         {
             self.mono.pop_front();
         }
-    }
-
-    fn thin_window(&mut self) {
-        if self.window.len() <= MAX_WINDOW_SIZE {
-            return;
-        }
-
-        let len = self.window.len();
-        let middle_start = KEEP_OLDEST;
-        let middle_end = len.saturating_sub(KEEP_RECENT);
-
-        if middle_end <= middle_start {
-            return;
-        }
-
-        let mut new_window = VecDeque::with_capacity(MAX_WINDOW_SIZE);
-
-        for i in 0..middle_start.min(len) {
-            new_window.push_back(self.window[i]);
-        }
-
-        let mut keep = true;
-        for i in middle_start..middle_end {
-            if keep {
-                new_window.push_back(self.window[i]);
-            }
-            keep = !keep;
-        }
-
-        for i in middle_end..len {
-            new_window.push_back(self.window[i]);
-        }
-
-        self.window = new_window;
     }
 }
 
@@ -166,8 +128,8 @@ impl Next<f64> for Minimum {
 
         // ALWAYS remove old data first, regardless of replace/add (evicts
         // expired points from both the window and the sealed-candidate deque).
-        let timestamp_nanos = timestamp.timestamp_nanos_opt().unwrap_or(i64::MIN);
-        self.remove_old(timestamp_nanos);
+        let ts_nanos = timestamp_nanos(timestamp);
+        self.remove_old(ts_nanos);
 
         if should_replace {
             // Same bucket: drop the current (newest) point. It is `window.back()`
@@ -184,11 +146,7 @@ impl Next<f64> for Minimum {
             // into the monotonic deque now, dropping dominated tail candidates
             // (any tail value >= it can never again be the min while it is
             // in-window, since it is newer).
-            while self
-                .mono
-                .back()
-                .map_or(false, |&(_, bv)| bv >= sealed_value)
-            {
+            while self.mono.back().is_some_and(|&(_, bv)| bv >= sealed_value) {
                 self.mono.pop_back();
             }
             self.mono.push_back((sealed_nanos, sealed_value));
@@ -197,15 +155,7 @@ impl Next<f64> for Minimum {
         // The new point becomes the current (newest) point. It stays OUT of
         // `mono` until a later new-bucket tick seals it.
         self.window.push_back((timestamp, value));
-        self.window_nanos.push_back(timestamp_nanos);
-
-        // Thin window if it exceeds max size (sparse sampling for memory
-        // efficiency). Thinning drops interior points, so rebuild mono to match.
-        let len_before = self.window.len();
-        self.thin_window();
-        if self.window.len() != len_before {
-            self.rebuild_transients();
-        }
+        self.window_nanos.push_back(ts_nanos);
 
         // O(1) min = min(best sealed candidate, current point). In debug builds,
         // cross-check against the authoritative scan so any desync fails loudly.
@@ -257,7 +207,9 @@ mod tests {
 
     // Helper function to create a DateTime<Utc> from a date string for testing
     fn datetime(s: &str) -> DateTime<Utc> {
-        Utc.datetime_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
     }
 
     #[test]
@@ -318,38 +270,52 @@ mod tests {
     /// The O(1) monotonic path must equal the O(window) scan for every call.
     /// `next()` already `debug_assert`s `min == find_min_value()` each step, so
     /// varied/adversarial sequences make that scan oracle validate the fast path
-    /// across eviction, same-bucket replacement, thinning, equal values, runs.
+    /// across eviction, same-bucket replacement, large windows, equal values, runs.
     #[test]
     fn monotonic_matches_scan_over_random_sequences() {
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         for &secs in &[2u64, 3600, 86_400, 7 * 86_400] {
             let mut min = Minimum::new(Duration::from_secs(secs)).unwrap();
-            let mut t = Utc.ymd(2020, 1, 1).and_hms(0, 0, 0);
+            let mut t = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
             for _ in 0..1500 {
                 let step = (lcg(&mut state) % (secs * 2 + 1)) as i64;
-                t = t + chrono::Duration::seconds(step);
+                t += chrono::Duration::seconds(step);
                 let v = (lcg(&mut state) % 20_000) as f64 / 100.0 - 100.0; // [-100,100)
                 let _ = min.next((t, v)); // internal debug_assert is the oracle
             }
         }
     }
 
-    /// Force >500 in-window points so `thin_window` fires and `mono` is rebuilt
-    /// from the thinned window; the internal debug_assert validates the min
-    /// stays identical to the (thinned) scan the original used. We bound rather
-    /// than assert exactness: the thinned min can never be below the true min.
+    /// Windows with >500 observations must retain every in-window point without
+    /// silently subsampling or dropping interior troughs.
     #[test]
-    fn monotonic_matches_scan_across_thinning() {
+    fn large_window_preserves_exact_minimum_without_subsampling() {
+        // 3-year daily window with 756 daily bars and a single trough at bar 200.
+        let mut daily_min = Minimum::new(Duration::from_secs(3 * 365 * 86_400)).unwrap();
+        let start = Utc.with_ymd_and_hms(2022, 1, 1, 21, 0, 0).unwrap();
+        let mut got = 0.0;
+        for i in 0..756i64 {
+            let v = if i == 200 {
+                1.0
+            } else {
+                100.0 + (i % 10) as f64
+            };
+            got = daily_min.next((start + chrono::Duration::days(i), v));
+        }
+        assert_eq!(daily_min.get_window().len(), 756);
+        assert_eq!(got, 1.0);
+
+        // Exact tracking over 900 scattered in-window points (also verifies
+        // the O(1) monotonic deque against the debug_assert scan oracle).
         let mut min = Minimum::new(Duration::from_secs(1_000_000 * 86_400)).unwrap();
-        let start = Utc.ymd(2000, 1, 1).and_hms(0, 0, 0);
         let mut true_running_min = f64::INFINITY;
         for i in 0..900i64 {
             let v = ((i.wrapping_mul(2_654_435_761)) % 1000) as f64;
             true_running_min = true_running_min.min(v);
-            let got = min.next((start + chrono::Duration::seconds(i), v));
-            assert!(got.is_finite());
-            assert!(got >= true_running_min, "thinned min fell below true min");
+            let got = min.next((start + chrono::Duration::days(i), v));
+            assert_eq!(got, true_running_min);
         }
+        assert_eq!(min.get_window().len(), 900);
     }
 
     #[cfg(feature = "serde")]

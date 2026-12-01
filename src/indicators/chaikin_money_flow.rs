@@ -46,11 +46,8 @@ impl ChaikinMoneyFlow {
         })
     }
 
-    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i64 {
-        let nanos = i64::try_from(self.window.as_nanos()).unwrap_or(i64::MAX);
-        now.timestamp_nanos_opt()
-            .unwrap_or(i64::MIN)
-            .saturating_sub(nanos)
+    fn cutoff_nanos(&self, now: DateTime<Utc>) -> i128 {
+        super::cutoff_nanos(now, self.window)
     }
 
     fn add_bar(&mut self, mfv: f64, vol: f64) {
@@ -74,7 +71,7 @@ impl ChaikinMoneyFlow {
         while self
             .bars
             .front()
-            .is_some_and(|(ts, _, _)| ts.timestamp_nanos_opt().unwrap_or(i64::MIN) <= cutoff)
+            .is_some_and(|&(ts, _, _)| super::timestamp_nanos(ts) <= cutoff)
         {
             if let Some((_, mfv, vol)) = self.bars.pop_front() {
                 self.remove_bar(mfv, vol);
@@ -96,8 +93,7 @@ where
                 self.remove_bar(mfv, vol);
             }
         }
-        let (high, low, close, volume) =
-            (input.high(), input.low(), input.close(), input.volume());
+        let (high, low, close, volume) = (input.high(), input.low(), input.close(), input.volume());
         let clv = if high > low {
             ((close - low) - (high - close)) / (high - low)
         } else {
@@ -169,11 +165,9 @@ mod tests {
     #[test]
     fn persistent_buying_pressure_reads_positive() {
         let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let mut cmf = ChaikinMoneyFlow::new(
-            Duration::from_secs(3 * 86_400),
-            Duration::from_secs(86_400),
-        )
-        .unwrap();
+        let mut cmf =
+            ChaikinMoneyFlow::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400))
+                .unwrap();
         let mut out = 0.0;
         for i in 0..3 {
             // Close at the high every bar → CLV = +1 → CMF = +1.

@@ -76,7 +76,7 @@ where
 
     fn next(&mut self, (timestamp, input): (DateTime<Utc>, T)) -> Self::Output {
         let update = self.buckets.update(timestamp);
-        if update == BucketUpdate::Append {
+        if matches!(update, BucketUpdate::First | BucketUpdate::Append) {
             self.snapshot = Some((self.upper, self.lower, self.direction));
         } else if let Some((upper, lower, direction)) = self.snapshot {
             // Revision: the owned ATR already swapped its own contribution,
@@ -201,7 +201,7 @@ mod tests {
         let mut b = a.clone();
         for i in 0..3 {
             let input = (t + chrono::Duration::days(i), bar(11.0, 9.0, 10.0));
-            a.next(input.clone());
+            a.next(input);
             b.next(input);
         }
         let ts = t + chrono::Duration::days(3);
@@ -212,5 +212,31 @@ mod tests {
         // Evaluating the same bucket again must be idempotent.
         let again = a.next((ts, bar(12.0, 8.0, 11.0)));
         assert!((again.value - revised.value).abs() < 1e-9);
+    }
+
+    #[test]
+    fn first_bar_revision_matches_final_bar_only() {
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut revised = Supertrend::new(
+            Duration::from_secs(3 * 86_400),
+            Duration::from_secs(86_400),
+            3.0,
+        )
+        .unwrap();
+        revised.next((t, bar(125.0, 120.0, 122.0)));
+        let r1 = revised.next((t + chrono::Duration::hours(2), bar(102.0, 98.0, 100.0)));
+        let r2 = revised.next((t + chrono::Duration::days(1), bar(104.0, 99.0, 103.0)));
+
+        let mut final_only = Supertrend::new(
+            Duration::from_secs(3 * 86_400),
+            Duration::from_secs(86_400),
+            3.0,
+        )
+        .unwrap();
+        let f1 = final_only.next((t + chrono::Duration::hours(2), bar(102.0, 98.0, 100.0)));
+        let f2 = final_only.next((t + chrono::Duration::days(1), bar(104.0, 99.0, 103.0)));
+
+        assert_eq!(r1, f1);
+        assert_eq!(r2, f2);
     }
 }
