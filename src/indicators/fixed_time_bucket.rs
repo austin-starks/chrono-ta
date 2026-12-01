@@ -17,7 +17,9 @@ pub(crate) enum BucketUpdate {
 #[derive(Debug, Clone)]
 pub(crate) struct FixedTimeBucket {
     width: Duration,
-    current: Option<i128>,
+    // Low and high words preserve the complete signed bucket index in codecs
+    // such as BSON that only support signed integers up to 64 bits.
+    current: Option<[i64; 2]>,
 }
 
 impl FixedTimeBucket {
@@ -34,7 +36,8 @@ impl FixedTimeBucket {
     pub(crate) fn update(&mut self, timestamp: DateTime<Utc>) -> BucketUpdate {
         let width_nanos = super::duration_nanos(self.width);
         let ts_nanos = super::timestamp_nanos(timestamp);
-        let bucket = ts_nanos.div_euclid(width_nanos);
+        let index = ts_nanos.div_euclid(width_nanos);
+        let bucket = [index as i64, (index >> 64) as i64];
 
         let update = match self.current {
             None => BucketUpdate::First,
@@ -80,5 +83,26 @@ mod tests {
         assert_eq!(buckets.update(t_far_1), BucketUpdate::First);
         assert_eq!(buckets.update(t_far_1), BucketUpdate::Replace);
         assert_eq!(buckets.update(t_far_2), BucketUpdate::Append);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn restores_wide_bucket_ids_from_3_0_3_bincode_snapshots() {
+        #[derive(Serialize)]
+        struct PreviousBucket {
+            width: Duration,
+            current: Option<i128>,
+        }
+        for year in [1400, 2026, 2500] {
+            let time = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap();
+            let old = PreviousBucket {
+                width: Duration::from_nanos(1),
+                current: Some(crate::indicators::timestamp_nanos(time)),
+            };
+            let bytes = bincode::serialize(&old).unwrap();
+            let mut restored: FixedTimeBucket = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(restored.update(time), BucketUpdate::Replace);
+            assert_eq!(bincode::serialize(&restored).unwrap(), bytes);
+        }
     }
 }
