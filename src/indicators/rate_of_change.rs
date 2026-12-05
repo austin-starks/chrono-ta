@@ -86,12 +86,16 @@ impl Next<f64> for RateOfChange {
             let (_, oldest_value) = self.window.front().expect("Window has at least one item");
             let (_, newest_value) = self.window.back().expect("Window has at least one item");
 
-            // Ensure we do not divide by zero
-            if *oldest_value != 0.0 {
+            // Propagate NaN; avoid dividing by zero on finite 0.0 anchor.
+            if oldest_value.is_nan() || newest_value.is_nan() {
+                f64::NAN
+            } else if *oldest_value != 0.0 {
                 (newest_value - oldest_value) / oldest_value * 100.0
             } else {
                 0.0
             }
+        } else if value.is_nan() {
+            f64::NAN
         } else {
             0.0
         }

@@ -149,17 +149,17 @@ where
             self.lows = snap.lows;
         }
         let (high, low) = (input.high(), input.low());
-        if high.is_nan() || low.is_nan() {
+        if !high.is_finite() || !low.is_finite() {
             self.live = None;
             self.sar = Some(f64::NAN);
             return f64::NAN;
         }
         self.live = Some((high, low));
 
-        // Seed from the first bar (or re-seed cleanly after a NaN bar): long
-        // with the low as the initial SAR.
+        // Seed from the first bar (or re-seed cleanly after a non-finite bar):
+        // long with the low as the initial SAR.
         let mut sar = match self.sar {
-            Some(sar) if !sar.is_nan() => sar,
+            Some(sar) if sar.is_finite() && self.extreme.is_none_or(f64::is_finite) => sar,
             _ => {
                 self.long = true;
                 self.highs.clear();
@@ -181,7 +181,7 @@ where
                 // extreme, current bar's high, or immediately preceding bar's high.
                 sar = extreme.max(high);
                 if let Some(prev_high) = self.highs.last() {
-                    if !prev_high.is_nan() {
+                    if prev_high.is_finite() {
                         sar = sar.max(prev_high);
                     }
                 }
@@ -191,9 +191,14 @@ where
                     self.acceleration = (self.acceleration + self.step).min(self.maximum);
                 }
                 sar += self.acceleration * (extreme - sar);
+                if !sar.is_finite() {
+                    self.live = None;
+                    self.sar = Some(f64::NAN);
+                    return f64::NAN;
+                }
                 // Wilder's clamp: never above the prior two sealed periods' lows.
                 for &prior in self.lows.as_slice() {
-                    if !prior.is_nan() {
+                    if prior.is_finite() {
                         sar = sar.min(prior);
                     }
                 }
@@ -207,7 +212,7 @@ where
             // extreme, current bar's low, or immediately preceding bar's low.
             sar = extreme.min(low);
             if let Some(prev_low) = self.lows.last() {
-                if !prev_low.is_nan() {
+                if prev_low.is_finite() {
                     sar = sar.min(prev_low);
                 }
             }
@@ -217,9 +222,14 @@ where
                 self.acceleration = (self.acceleration + self.step).min(self.maximum);
             }
             sar += self.acceleration * (extreme - sar);
+            if !sar.is_finite() {
+                self.live = None;
+                self.sar = Some(f64::NAN);
+                return f64::NAN;
+            }
             // Wilder's clamp: never below the prior two sealed periods' highs.
             for &prior in self.highs.as_slice() {
-                if !prior.is_nan() {
+                if prior.is_finite() {
                     sar = sar.max(prior);
                 }
             }

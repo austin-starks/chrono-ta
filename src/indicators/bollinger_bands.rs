@@ -55,7 +55,15 @@ impl BollingerBands {
     pub fn next_bands(&mut self, input: (DateTime<Utc>, f64)) -> BollingerBandsOutput {
         let sd = self.sd.next(input);
         let average = self.sd.mean();
-        let spread = sd * self.multiplier.abs();
+        let spread = if self.multiplier == 0.0 {
+            if sd.is_nan() {
+                f64::NAN
+            } else {
+                0.0
+            }
+        } else {
+            sd * self.multiplier.abs()
+        };
         BollingerBandsOutput {
             average,
             upper: average + spread,
@@ -74,7 +82,15 @@ impl Next<f64> for BollingerBands {
     fn next(&mut self, input: (DateTime<Utc>, f64)) -> Self::Output {
         let sd = self.sd.next(input);
         let mean = self.sd.mean();
-        mean + sd * self.multiplier
+        if self.multiplier == 0.0 {
+            if sd.is_nan() {
+                f64::NAN
+            } else {
+                mean
+            }
+        } else {
+            mean + sd * self.multiplier
+        }
     }
 }
 

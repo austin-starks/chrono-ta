@@ -87,7 +87,7 @@ where
         }
         let (high, low, close) = (input.high(), input.low(), input.close());
         let atr = self.atr.next((timestamp, input));
-        if high.is_nan() || low.is_nan() || close.is_nan() || atr.is_nan() {
+        if !high.is_finite() || !low.is_finite() || !close.is_finite() || !atr.is_finite() {
             self.upper = Some(f64::NAN);
             self.lower = Some(f64::NAN);
             return SupertrendOutput {
@@ -98,6 +98,14 @@ where
         let hl2 = (high + low) / 2.0;
         let basic_upper = hl2 + self.multiplier * atr;
         let basic_lower = hl2 - self.multiplier * atr;
+        if basic_upper.is_nan() || basic_lower.is_nan() {
+            self.upper = Some(f64::NAN);
+            self.lower = Some(f64::NAN);
+            return SupertrendOutput {
+                value: f64::NAN,
+                direction: self.direction,
+            };
+        }
 
         self.upper = Some(match self.upper {
             Some(prev) if self.direction == TrendDirection::Down && prev.is_finite() => {

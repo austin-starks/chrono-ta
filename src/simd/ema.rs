@@ -65,25 +65,39 @@ pub fn ema_continuation_into(values: &[f64], k: f64, s_prev: f64, out: &mut [f64
         return;
     }
 
+    // For `k == 1.0`, the recurrence `s_t = 1.0 * x_t + 0.0 * s_{t-1}` reduces
+    // to passing `values` through unchanged; short-circuiting avoids `0.0 * ±Inf`
+    // or `0.0 * NaN` poisoning from `s_prev` and matches streaming `EMA::next`.
+    if k == 1.0 {
+        out.copy_from_slice(values);
+        return;
+    }
+
     let a = 1.0 - k;
 
-    // Precompute powers of a and the column vectors for the
-    // lower-triangular block matrix.
+    // Precompute powers of a and k-scaled column vectors for the
+    // lower-triangular block matrix. Pre-scaling by `k` once outside the loop
+    // removes a vector multiply per block and prevents intermediate overflow
+    // on large finite inputs where unscaled `x0 + a*x1 + ...` exceeds `f64::MAX`.
     let a2 = a * a;
     let a3 = a2 * a;
     let a4 = a3 * a;
 
-    let col0 = f64x4::new([1.0, a, a2, a3]);
-    let col1 = f64x4::new([0.0, 1.0, a, a2]);
-    let col2 = f64x4::new([0.0, 0.0, 1.0, a]);
-    let col3 = f64x4::new([0.0, 0.0, 0.0, 1.0]);
+    let ka = k * a;
+    let ka2 = k * a2;
+    let ka3 = k * a3;
+
+    let col0 = f64x4::new([k, ka, ka2, ka3]);
+    let col1 = f64x4::new([0.0, k, ka, ka2]);
+    let col2 = f64x4::new([0.0, 0.0, k, ka]);
+    let col3 = f64x4::new([0.0, 0.0, 0.0, k]);
     let a_powers = f64x4::new([a, a2, a3, a4]);
-    let k_vec = f64x4::splat(k);
 
     let mut s_prev = s_prev;
     let n = values.len();
     let mut i = 0;
-    let k_finite = k.is_finite() && a4.is_finite();
+    let k_finite =
+        k.is_finite() && a4.is_finite() && ka.is_finite() && ka2.is_finite() && ka3.is_finite();
 
     while i + LANES <= n {
         let v0 = values[i];
@@ -114,10 +128,19 @@ pub fn ema_continuation_into(values: &[f64], k: f64, s_prev: f64, out: &mut [f64
         let x2 = f64x4::splat(v2);
         let x3 = f64x4::splat(v3);
 
-        let xc = x0 * col0 + x1 * col1 + x2 * col2 + x3 * col3;
-        let block = k_vec * xc + a_powers * f64x4::splat(s_prev);
+        let block = x0 * col0 + x1 * col1 + x2 * col2 + x3 * col3 + a_powers * f64x4::splat(s_prev);
 
         let arr = block.to_array();
+        if !arr[0].is_finite() || !arr[1].is_finite() || !arr[2].is_finite() || !arr[3].is_finite()
+        {
+            for j in 0..LANES {
+                s_prev = k * values[i + j] + a * s_prev;
+                out[i + j] = s_prev;
+            }
+            i += LANES;
+            continue;
+        }
+
         out[i] = arr[0];
         out[i + 1] = arr[1];
         out[i + 2] = arr[2];

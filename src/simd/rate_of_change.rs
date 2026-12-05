@@ -34,15 +34,15 @@ pub fn rate_of_change_into(values: &[f64], lag: usize, out: &mut [f64]) {
 
     let n = values.len();
     if lag == 0 || n <= lag {
-        for slot in out.iter_mut() {
-            *slot = 0.0;
+        for (slot, &val) in out.iter_mut().zip(values.iter()) {
+            *slot = if val.is_nan() { f64::NAN } else { 0.0 };
         }
         return;
     }
 
-    // Leading `lag` elements have no predecessor — emit zeros.
-    for slot in out[..lag].iter_mut() {
-        *slot = 0.0;
+    // Leading `lag` elements have no predecessor — emit zeros (preserving NaN).
+    for (slot, &val) in out[..lag].iter_mut().zip(values[..lag].iter()) {
+        *slot = if val.is_nan() { f64::NAN } else { 0.0 };
     }
 
     let one_hundred = f64x4::splat(100.0);
@@ -61,8 +61,10 @@ pub fn rate_of_change_into(values: &[f64], lag: usize, out: &mut [f64]) {
 
         let diff = cur - prev;
         let ratio = diff / prev * one_hundred;
-        // Where prev == 0, emit 0 instead of NaN/inf.
-        let safe = prev.cmp_eq(zero).blend(zero, ratio);
+        // Where prev == 0 and cur is not NaN, emit 0 instead of NaN/inf.
+        // `cur.cmp_eq(cur)` is all-1s iff cur is non-NaN, preserving NaN on [0.0, NaN].
+        let safe_zero_mask = prev.cmp_eq(zero) & cur.cmp_eq(cur);
+        let safe = safe_zero_mask.blend(zero, ratio);
         let arr = safe.to_array();
         out[i] = arr[0];
         out[i + 1] = arr[1];
@@ -73,11 +75,14 @@ pub fn rate_of_change_into(values: &[f64], lag: usize, out: &mut [f64]) {
 
     // Scalar tail.
     while i < n {
+        let cur = values[i];
         let prev = values[i - lag];
-        out[i] = if prev == 0.0 {
+        out[i] = if cur.is_nan() || prev.is_nan() {
+            f64::NAN
+        } else if prev == 0.0 {
             0.0
         } else {
-            (values[i] - prev) / prev * 100.0
+            (cur - prev) / prev * 100.0
         };
         i += 1;
     }
@@ -88,14 +93,23 @@ pub(crate) fn rate_of_change_scalar(values: &[f64], lag: usize) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![0.0; n];
     if lag == 0 || n <= lag {
+        for (slot, &val) in out.iter_mut().zip(values.iter()) {
+            *slot = if val.is_nan() { f64::NAN } else { 0.0 };
+        }
         return out;
     }
+    for (slot, &val) in out[..lag].iter_mut().zip(values[..lag].iter()) {
+        *slot = if val.is_nan() { f64::NAN } else { 0.0 };
+    }
     for i in lag..n {
+        let cur = values[i];
         let prev = values[i - lag];
-        out[i] = if prev == 0.0 {
+        out[i] = if cur.is_nan() || prev.is_nan() {
+            f64::NAN
+        } else if prev == 0.0 {
             0.0
         } else {
-            (values[i] - prev) / prev * 100.0
+            (cur - prev) / prev * 100.0
         };
     }
     out

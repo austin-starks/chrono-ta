@@ -129,8 +129,12 @@ where
         self.remove_expired(timestamp);
 
         let (highest, lowest) = self.ext.extremes(high, low);
-        let raw = if highest > lowest {
+        let raw = if highest.is_nan() || lowest.is_nan() || close.is_nan() {
+            f64::NAN
+        } else if highest > lowest {
             100.0 * (close - lowest) / (highest - lowest)
+        } else if !highest.is_finite() || !lowest.is_finite() {
+            f64::NAN
         } else {
             50.0
         };

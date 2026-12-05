@@ -75,8 +75,8 @@ where
             }
             BucketUpdate::Replace => {
                 let value = match self.ema_prev {
-                    Some(prev) => self.k * close + (1.0 - self.k) * prev,
-                    None => close,
+                    Some(prev) if self.k != 1.0 => self.k * close + (1.0 - self.k) * prev,
+                    _ => close,
                 };
                 self.ema_current = Some(value);
                 value
@@ -84,8 +84,8 @@ where
             BucketUpdate::Append => {
                 self.ema_prev = self.ema_current;
                 let value = match self.ema_prev {
-                    Some(prev) => self.k * close + (1.0 - self.k) * prev,
-                    None => close,
+                    Some(prev) if self.k != 1.0 => self.k * close + (1.0 - self.k) * prev,
+                    _ => close,
                 };
                 self.ema_current = Some(value);
                 value

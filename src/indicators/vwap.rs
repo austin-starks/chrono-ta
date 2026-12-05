@@ -22,15 +22,22 @@ fn point<T>(timestamp: DateTime<Utc>, input: &T) -> VwapPoint
 where
     T: High + Low + Close + Volume + ?Sized,
 {
+    let typical_price = (input.high() + input.low() + input.close()) / 3.0;
     let volume = input.volume();
-    if volume <= 0.0 || !volume.is_finite() {
+    if volume.is_nan() || typical_price.is_nan() {
+        return VwapPoint {
+            timestamp,
+            price_volume: f64::NAN,
+            volume: f64::NAN,
+        };
+    }
+    if volume <= 0.0 {
         return VwapPoint {
             timestamp,
             price_volume: 0.0,
             volume: 0.0,
         };
     }
-    let typical_price = (input.high() + input.low() + input.close()) / 3.0;
     VwapPoint {
         timestamp,
         price_volume: typical_price * volume,
@@ -39,7 +46,13 @@ where
 }
 
 fn value(price_volume: f64, volume: f64) -> Option<f64> {
-    (volume > 0.0).then_some(price_volume / volume)
+    if price_volume.is_nan() || volume.is_nan() {
+        Some(f64::NAN)
+    } else if volume > 0.0 {
+        Some(price_volume / volume)
+    } else {
+        None
+    }
 }
 
 /// Volume-weighted average typical price over an elapsed-time window.
@@ -57,6 +70,11 @@ pub struct RollingVwap {
     /// never divide residual floating-point dust.
     #[cfg_attr(feature = "serde", serde(skip))]
     nonzero_vol_count: usize,
+    /// Number of `NaN` observations currently in `window`. Transient; rebuilt
+    /// after deserialization so active `NaN` volume/price bars propagate
+    /// `Some(NaN)` until they expire or are replaced.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    nan_count: usize,
     /// Number of eviction/replacement mutations since the last exact resync.
     #[cfg_attr(feature = "serde", serde(skip))]
     ops_since_recompute: usize,
@@ -77,6 +95,7 @@ impl RollingVwap {
             price_volume: 0.0,
             volume: 0.0,
             nonzero_vol_count: 0,
+            nan_count: 0,
             ops_since_recompute: 0,
             stats_synced: true,
         })
@@ -94,7 +113,12 @@ impl RollingVwap {
         let mut pv = 0.0;
         let mut vol = 0.0;
         let mut nonzero = 0usize;
+        let mut nans = 0usize;
         for p in &self.window {
+            if p.price_volume.is_nan() || p.volume.is_nan() {
+                nans += 1;
+                continue;
+            }
             pv += p.price_volume;
             vol += p.volume;
             if p.volume > 0.0 {
@@ -104,11 +128,17 @@ impl RollingVwap {
         self.price_volume = pv;
         self.volume = vol;
         self.nonzero_vol_count = nonzero;
+        self.nan_count = nans;
         self.ops_since_recompute = 0;
         self.stats_synced = true;
     }
 
     fn subtract_point(&mut self, removed: VwapPoint) -> bool {
+        if removed.price_volume.is_nan() || removed.volume.is_nan() {
+            self.nan_count = self.nan_count.saturating_sub(1);
+            self.ops_since_recompute += 1;
+            return false;
+        }
         let old_pv = self.price_volume;
         let old_vol = self.volume;
         self.price_volume -= removed.price_volume;
@@ -140,6 +170,7 @@ impl RollingVwap {
             self.price_volume = 0.0;
             self.volume = 0.0;
             self.nonzero_vol_count = 0;
+            self.nan_count = 0;
             self.ops_since_recompute = 0;
             need_resync = false;
         }
@@ -169,18 +200,27 @@ where
                 self.price_volume = 0.0;
                 self.volume = 0.0;
                 self.nonzero_vol_count = 0;
+                self.nan_count = 0;
                 self.ops_since_recompute = 0;
                 need_resync = false;
             }
         }
 
         let current = point(timestamp, &input);
-        self.price_volume += current.price_volume;
-        self.volume += current.volume;
-        if current.volume > 0.0 {
-            self.nonzero_vol_count += 1;
+        if current.price_volume.is_nan() || current.volume.is_nan() {
+            self.nan_count += 1;
+        } else {
+            self.price_volume += current.price_volume;
+            self.volume += current.volume;
+            if current.volume > 0.0 {
+                self.nonzero_vol_count += 1;
+            }
         }
         self.window.push_back(current);
+
+        if self.nan_count > 0 {
+            return Some(f64::NAN);
+        }
 
         if self.nonzero_vol_count == 0 {
             self.price_volume = 0.0;
@@ -198,7 +238,9 @@ where
             self.recompute_totals();
         }
 
-        if self.nonzero_vol_count == 0 {
+        if self.nan_count > 0 {
+            Some(f64::NAN)
+        } else if self.nonzero_vol_count == 0 {
             None
         } else {
             value(self.price_volume, self.volume)
@@ -215,6 +257,7 @@ impl Reset for RollingVwap {
         self.price_volume = 0.0;
         self.volume = 0.0;
         self.nonzero_vol_count = 0;
+        self.nan_count = 0;
         self.ops_since_recompute = 0;
         self.stats_synced = true;
     }

@@ -92,10 +92,10 @@ where
         let mut lowest = f64::INFINITY;
         let mut shifted_sum = 0.0;
         let mut raw_sum = 0.0;
-        let mut any_nan = false;
+        let mut any_non_finite = false;
         for &(_, tp) in &self.bars {
-            if tp.is_nan() {
-                any_nan = true;
+            if !tp.is_finite() {
+                any_non_finite = true;
             }
             highest = highest.max(tp);
             lowest = lowest.min(tp);
@@ -103,7 +103,7 @@ where
             raw_sum += tp;
         }
         self.tp_sum = raw_sum;
-        if any_nan {
+        if any_non_finite {
             return f64::NAN;
         }
 
@@ -114,7 +114,9 @@ where
         }
         let deviation = dev_sum / n;
         let current = self.bars.back().map(|&(_, tp)| tp).unwrap_or(mean);
-        if highest == lowest || deviation == 0.0 {
+        if !mean.is_finite() || !deviation.is_finite() {
+            f64::NAN
+        } else if highest == lowest || deviation == 0.0 {
             0.0
         } else {
             (current - mean) / (self.constant * deviation)

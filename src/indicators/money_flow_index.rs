@@ -26,9 +26,9 @@ pub struct MoneyFlowIndex {
     window: Duration,
     buckets: FixedTimeBucket,
     bars: VecDeque<(DateTime<Utc>, f64, f64)>,
-    /// Signed money flow per bar, parallel to `bars`: +tp×vol when the
-    /// typical rose vs its in-window predecessor, −tp×vol when it fell, 0
-    /// for the window front (nothing before it) and flat bars, `NaN` when the
+    /// Signed money flow per bar, parallel to `bars`: +|tp×vol| when the
+    /// typical price rose vs its in-window predecessor, −|tp×vol| when it fell,
+    /// 0 for the window front (nothing before it) and flat bars, `NaN` when the
     /// bar or its predecessor was `NaN`.
     contrib: VecDeque<f64>,
     positive: f64,
@@ -150,8 +150,15 @@ impl MoneyFlowIndex {
             return 0.0;
         }
         match prev_tp {
-            Some(prev) if new_tp > prev => new_tp * volume,
-            Some(prev) if new_tp < prev => -(new_tp * volume),
+            Some(prev) if new_tp > prev => (new_tp * volume).abs(),
+            Some(prev) if new_tp < prev => {
+                let flow = (new_tp * volume).abs();
+                if flow == 0.0 {
+                    0.0
+                } else {
+                    -flow
+                }
+            }
             _ => 0.0,
         }
     }

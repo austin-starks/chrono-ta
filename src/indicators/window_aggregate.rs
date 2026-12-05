@@ -153,8 +153,29 @@ impl WindowAggregate for DrawdownAgg {
     }
 }
 
+#[inline]
+fn nan_propagating_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+#[inline]
+fn nan_propagating_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 /// Bare window extrema: highest high and lowest low. One `MonoidWindow` per
 /// leg (highs, lows); the pair answers range queries in O(1).
+///
+/// Propagates `NaN` across combinations so any active `NaN` inside the window
+/// yields `NaN` until it expires, matching `Maximum`/`Minimum`.
 #[derive(Debug, Clone)]
 pub struct MinMaxAgg {
     pub lo: f64,
@@ -171,8 +192,8 @@ impl WindowAggregate for MinMaxAgg {
 
     fn combine(&self, other: &Self) -> Self {
         Self {
-            lo: self.lo.min(other.lo),
-            hi: self.hi.max(other.hi),
+            lo: nan_propagating_min(self.lo, other.lo),
+            hi: nan_propagating_max(self.hi, other.hi),
         }
     }
 
@@ -218,11 +239,11 @@ impl SlidingExtrema {
         let hi = self
             .highs
             .aggregate()
-            .map_or(live_high, |agg| agg.hi.max(live_high));
+            .map_or(live_high, |agg| nan_propagating_max(agg.hi, live_high));
         let lo = self
             .lows
             .aggregate()
-            .map_or(live_low, |agg| agg.lo.min(live_low));
+            .map_or(live_low, |agg| nan_propagating_min(agg.lo, live_low));
         (hi, lo)
     }
 
@@ -317,5 +338,35 @@ mod tests {
         let agg = window.aggregate().unwrap();
         assert!(!agg.ratio().is_nan());
         assert_eq!(agg.ratio(), 0.0);
+    }
+
+    #[test]
+    fn min_max_agg_propagates_nan_and_recovers_on_expiry() {
+        use chrono::TimeZone;
+
+        let a = MinMaxAgg::leaf(10.0);
+        let nan = MinMaxAgg::leaf(f64::NAN);
+        let b = MinMaxAgg::leaf(20.0);
+
+        assert!(a.combine(&nan).hi.is_nan());
+        assert!(a.combine(&nan).lo.is_nan());
+        assert!(nan.combine(&b).hi.is_nan());
+        assert!(nan.combine(&b).lo.is_nan());
+        assert!(a.combine(&nan).combine(&b).hi.is_nan());
+        assert!(a.combine(&nan.combine(&b)).hi.is_nan());
+
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut ext = SlidingExtrema::default();
+        ext.commit(t0, 12.0, 8.0);
+        ext.commit(t0 + chrono::Duration::days(1), f64::NAN, 9.0);
+        let (hi, lo) = ext.extremes(15.0, 7.0);
+        assert!(hi.is_nan());
+        assert_eq!(lo, 7.0);
+
+        // Expire both t0 and day 1 -> exact finite recovery.
+        ext.expire_before(super::super::timestamp_nanos(
+            t0 + chrono::Duration::days(1),
+        ));
+        assert_eq!(ext.extremes(15.0, 7.0), (15.0, 7.0));
     }
 }

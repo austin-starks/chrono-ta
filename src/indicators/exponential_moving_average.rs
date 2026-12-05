@@ -101,17 +101,22 @@ impl Next<f64> for ExponentialMovingAverage {
                 // First bucket has no prior EMA state; a revision replaces the seed directly.
                 self.current = value;
             } else if let Some(prev) = self.prev_current {
-                self.current = (self.k * value) + ((1.0 - self.k) * prev);
+                self.current = if self.k == 1.0 {
+                    value
+                } else {
+                    (self.k * value) + ((1.0 - self.k) * prev)
+                };
             } else {
                 // Legacy fallback only for state deserialized without `prev_current`
                 // and `is_first_bucket`.
-                let old_current = if (1.0 - self.k) != 0.0 {
-                    (self.current - self.k * self.last_value) / (1.0 - self.k)
+                if self.k == 1.0 {
+                    self.prev_current = Some(value);
+                    self.current = value;
                 } else {
-                    value
-                };
-                self.prev_current = Some(old_current);
-                self.current = (self.k * value) + ((1.0 - self.k) * old_current);
+                    let old_current = (self.current - self.k * self.last_value) / (1.0 - self.k);
+                    self.prev_current = Some(old_current);
+                    self.current = (self.k * value) + ((1.0 - self.k) * old_current);
+                }
             }
         } else if self.is_new {
             self.is_new = false;
@@ -121,7 +126,11 @@ impl Next<f64> for ExponentialMovingAverage {
         } else {
             self.is_first_bucket = false;
             self.prev_current = Some(self.current);
-            self.current = (self.k * value) + ((1.0 - self.k) * self.current);
+            self.current = if self.k == 1.0 {
+                value
+            } else {
+                (self.k * value) + ((1.0 - self.k) * self.current)
+            };
         }
 
         self.last_value = value;

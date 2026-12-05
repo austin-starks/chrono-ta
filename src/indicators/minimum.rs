@@ -97,9 +97,14 @@ impl Minimum {
         self.mono.clear();
         self.nan_count = 0;
         let sealed_len = self.window.len().saturating_sub(1);
+        let mut max_ts = i128::MIN;
         for (index, &(timestamp, value)) in self.window.iter().enumerate() {
-            let ts_nanos = timestamp_nanos(timestamp);
-            self.window_nanos.push_back(ts_nanos);
+            // Effective expiry timestamp (prefix max) stays monotonically
+            // non-decreasing even if `window` contains out-of-order stamps,
+            // matching `window`'s front-pop expiry predicate exactly.
+            let eff_nanos = max_ts.max(timestamp_nanos(timestamp));
+            max_ts = eff_nanos;
+            self.window_nanos.push_back(eff_nanos);
             if value.is_nan() {
                 self.nan_count += 1;
                 continue;
@@ -110,7 +115,7 @@ impl Minimum {
             while self.mono.back().is_some_and(|&(_, bv)| bv >= value) {
                 self.mono.pop_back();
             }
-            self.mono.push_back((ts_nanos, value));
+            self.mono.push_back((eff_nanos, value));
         }
         self.transients_synced = true;
     }
@@ -187,9 +192,15 @@ impl Next<f64> for Minimum {
         }
 
         // The new point becomes the current (newest) point. It stays OUT of
-        // `mono` until a later new-bucket tick seals it.
+        // `mono` until a later new-bucket tick seals it. Maintain a monotonic
+        // prefix-max expiry stamp so out-of-order timestamps never break
+        // `mono` dominance or diverge from `window`'s front-pop expiry.
+        let eff_nanos = self
+            .window_nanos
+            .back()
+            .map_or(ts_nanos, |&prev| prev.max(ts_nanos));
         self.window.push_back((timestamp, value));
-        self.window_nanos.push_back(ts_nanos);
+        self.window_nanos.push_back(eff_nanos);
         if value.is_nan() {
             self.nan_count += 1;
         }
