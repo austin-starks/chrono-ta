@@ -218,18 +218,11 @@ where
         }
         self.window.push_back(current);
 
-        if self.nan_count > 0 {
-            return Some(f64::NAN);
-        }
-
         if self.nonzero_vol_count == 0 {
             self.price_volume = 0.0;
             self.volume = 0.0;
             self.ops_since_recompute = 0;
-            return None;
-        }
-
-        if need_resync
+        } else if need_resync
             || (!self.price_volume.is_finite() && current.price_volume.is_finite())
             || (!self.volume.is_finite() && current.volume.is_finite())
             || self.volume <= 0.0

@@ -95,10 +95,10 @@ where
                 direction: self.direction,
             };
         }
-        let hl2 = (high + low) / 2.0;
+        let hl2 = high * 0.5 + low * 0.5;
         let basic_upper = hl2 + self.multiplier * atr;
         let basic_lower = hl2 - self.multiplier * atr;
-        if basic_upper.is_nan() || basic_lower.is_nan() {
+        if !basic_upper.is_finite() || !basic_lower.is_finite() {
             self.upper = Some(f64::NAN);
             self.lower = Some(f64::NAN);
             return SupertrendOutput {

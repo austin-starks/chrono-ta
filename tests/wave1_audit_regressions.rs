@@ -1221,3 +1221,146 @@ fn m4_parabolic_sar_finite_overflow_and_cci_neg_inf_and_keltner_replace() {
     ));
     assert_eq!(rev.middle, 13.0);
 }
+
+#[test]
+fn review_rolling_vwap_resyncs_outlier_eviction_and_replace_during_concurrent_nan() {
+    // 1) Expiry case: huge outlier on day 0 expires on day 3 concurrently with a NaN bar entering.
+    // Skipping `recompute_totals()` leaves catastrophic-cancellation dust that corrupts recovery.
+    let mut rvwap =
+        RollingVwap::new(Duration::from_secs(3 * 86_400), Duration::from_secs(86_400)).unwrap();
+    assert_eq!(
+        rvwap.next((day(0), RawBar::ohlcv(100.0, 100.0, 100.0, 1e16))),
+        Some(100.0)
+    );
+    assert!(rvwap
+        .next((day(1), RawBar::ohlcv(10.0, 10.0, 10.0, 0.1)))
+        .is_some());
+    assert!(rvwap
+        .next((day(2), RawBar::ohlcv(10.0, 10.0, 10.0, 0.1)))
+        .is_some());
+    // Day 3 expires day 0 (vol=1e16) while injecting NaN on day 3.
+    assert!(rvwap
+        .next((day(3), RawBar::ohlcv(10.0, 10.0, 10.0, f64::NAN)))
+        .unwrap()
+        .is_nan());
+
+    let mut rvwap_expiry = rvwap.clone();
+    // Same-bucket replacement of day 3 NaN: active bars [day1(10,0.1), day2(10,0.1), day3(20,0.2)] -> 15.0.
+    let after_replace = rvwap
+        .next((
+            day(3) + ChronoDuration::hours(1),
+            RawBar::ohlcv(20.0, 20.0, 20.0, 0.2),
+        ))
+        .unwrap();
+    assert!(
+        (after_replace - 15.0).abs() < 1e-9,
+        "RollingVwap post-replace VWAP corrupted by skipped resync: got {after_replace}, expected 15.0"
+    );
+
+    // Expiry recovery: keep day 3 as NaN until day 6 expires it -> [day4(10,0.1), day5(10,0.1), day6(20,0.2)] -> 15.0.
+    assert!(rvwap_expiry
+        .next((day(4), RawBar::ohlcv(10.0, 10.0, 10.0, 0.1)))
+        .unwrap()
+        .is_nan());
+    assert!(rvwap_expiry
+        .next((day(5), RawBar::ohlcv(10.0, 10.0, 10.0, 0.1)))
+        .unwrap()
+        .is_nan());
+    let after_expiry = rvwap_expiry
+        .next((day(6), RawBar::ohlcv(20.0, 20.0, 20.0, 0.2)))
+        .unwrap();
+    assert!(
+        (after_expiry - 15.0).abs() < 1e-9,
+        "RollingVwap post-expiry VWAP corrupted by skipped resync: got {after_expiry}, expected 15.0"
+    );
+
+    // 2) Same-bucket replacement of huge outlier directly with NaN, then recovery on expiry.
+    let mut rvwap_rep =
+        RollingVwap::new(Duration::from_secs(2 * 86_400), Duration::from_secs(86_400)).unwrap();
+    assert_eq!(
+        rvwap_rep.next((day(0), RawBar::ohlcv(10.0, 10.0, 10.0, 0.1))),
+        Some(10.0)
+    );
+    let _ = rvwap_rep.next((day(1), RawBar::ohlcv(100.0, 100.0, 100.0, 1e16)));
+    assert!(rvwap_rep
+        .next((
+            day(1) + ChronoDuration::hours(1),
+            RawBar::ohlcv(10.0, 10.0, 10.0, f64::NAN),
+        ))
+        .unwrap()
+        .is_nan());
+    assert!(rvwap_rep
+        .next((day(2), RawBar::ohlcv(30.0, 30.0, 30.0, 0.1)))
+        .unwrap()
+        .is_nan());
+    // Day 1's revised NaN was stamped at day(1) + 1h, so day(3) + 1h expires it (<= cutoff).
+    let recovered = rvwap_rep
+        .next((
+            day(3) + ChronoDuration::hours(1),
+            RawBar::ohlcv(50.0, 50.0, 50.0, 0.1),
+        ))
+        .unwrap();
+    assert!(
+        (recovered - 40.0).abs() < 1e-9,
+        "RollingVwap post-replace-to-NaN recovery corrupted: got {recovered}, expected 40.0"
+    );
+}
+
+#[test]
+fn review_supertrend_avoids_hl2_overflow_and_guards_infinite_basic_bands() {
+    // Finite (1e308, 1e308, 1e308): hl2 = high*0.5 + low*0.5 = 1e308 (no overflow, no spurious Down flip).
+    let mut st_flat = Supertrend::new(
+        Duration::from_secs(2 * 86_400),
+        Duration::from_secs(86_400),
+        3.0,
+    )
+    .unwrap();
+    let flat_out = st_flat.next((day(0), RawBar::ohlc(1e308, 1e308, 1e308)));
+    assert_eq!(
+        flat_out.direction,
+        chrono_ta::indicators::TrendDirection::Up
+    );
+    assert_eq!(flat_out.value, 1e308);
+
+    // Finite (1e308, 0.0, 0.5e308) with multiplier=3.0: multiplier*atr = +Inf -> basic bands ±Inf -> NaN.
+    let mut st_wide = Supertrend::new(
+        Duration::from_secs(2 * 86_400),
+        Duration::from_secs(86_400),
+        3.0,
+    )
+    .unwrap();
+    let wide_out = st_wide.next((day(0), RawBar::ohlc(1e308, 0.0, 0.5e308)));
+    assert!(
+        wide_out.value.is_nan(),
+        "expected NaN when basic bands overflow to ±Inf, got {}",
+        wide_out.value
+    );
+    assert_eq!(
+        wide_out.direction,
+        chrono_ta::indicators::TrendDirection::Up
+    );
+}
+
+#[test]
+fn review_stochastic_and_williams_r_flat_window_with_infinite_close_emits_nan() {
+    let dur = Duration::from_secs(2 * 86_400);
+    let bucket = Duration::from_secs(86_400);
+
+    for inf_close in [f64::INFINITY, f64::NEG_INFINITY] {
+        let mut s = Stochastic::new(dur, bucket, 1, 1).unwrap();
+        let out = s.next((day(0), RawBar::ohlc(10.0, 10.0, inf_close)));
+        assert!(
+            out.k.is_nan() && out.d.is_nan(),
+            "Stochastic flat window with close={inf_close} emitted {}, {}",
+            out.k,
+            out.d
+        );
+
+        let mut w = WilliamsR::new(dur, bucket).unwrap();
+        let w_out = w.next((day(0), RawBar::ohlc(10.0, 10.0, inf_close)));
+        assert!(
+            w_out.is_nan(),
+            "WilliamsR flat window with close={inf_close} emitted {w_out}"
+        );
+    }
+}

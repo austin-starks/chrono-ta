@@ -98,7 +98,7 @@ where
             f64::NAN
         } else if highest > lowest {
             -100.0 * (highest - close) / (highest - lowest)
-        } else if !highest.is_finite() || !lowest.is_finite() {
+        } else if !highest.is_finite() || !lowest.is_finite() || !close.is_finite() {
             f64::NAN
         } else {
             -50.0
